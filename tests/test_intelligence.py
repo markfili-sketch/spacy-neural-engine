@@ -1,0 +1,130 @@
+"""Tests for the Resource Profiler, Performance Intelligence (SQLite) and Smart Scheduler."""
+
+from __future__ import annotations
+
+import sqlite3
+
+import pytest
+import spacy
+
+from neural_engine.intelligence import PerformanceIntelligence, RunRecord
+from neural_engine.profiler import ENGINE_VERSION, HardwareProfile, ResourceProfiler, pipeline_signature
+from neural_engine.scheduler import MIN_BATCH, SmartScheduler
+
+
+def _hw(physical: int = 8, free_mb: float = 16_000.0) -> HardwareProfile:
+    return HardwareProfile(physical, physical * 2, 32_000.0, free_mb, "x86_64", "fp-test")
+
+
+def _record(**overrides) -> RunRecord:
+    base = dict(
+        engine_version=ENGINE_VERSION, spacy_version=spacy.__version__, model_name="it_pipeline",
+        pipeline_signature="sig", hw_fingerprint="fp-test", mode="balanced", used_bypass=False,
+        n_workers=4, batch_size=64, doc_count=1000, unique_doc_count=1000, avg_doc_len=200.0,
+        duration_sec=2.0, throughput_dps=500.0, peak_ram_mb=900.0,
+    )
+    base.update(overrides)
+    return RunRecord(**base)
+
+
+def test_profiler_detects_hardware():
+    hw = ResourceProfiler.detect()
+    assert hw.physical_cores >= 1 and hw.logical_cores >= hw.physical_cores
+    assert hw.total_ram_mb > 0 and 0 < hw.available_ram_mb <= hw.total_ram_mb
+    assert hw.hw_fingerprint == ResourceProfiler.detect().hw_fingerprint
+
+
+def test_fingerprint_is_deterministic_and_rounds_ram():
+    gb = 1024**3
+    a = ResourceProfiler.hw_fingerprint(4, 16 * gb, "x86_64")
+    assert a == ResourceProfiler.hw_fingerprint(4, int(16.2 * gb), "x86_64")
+    assert a != ResourceProfiler.hw_fingerprint(8, 16 * gb, "x86_64")
+    assert a != ResourceProfiler.hw_fingerprint(4, 16 * gb, "arm64")
+
+
+def test_pipeline_signature_changes_with_pipeline():
+    a = spacy.blank("it")
+    b = spacy.blank("it")
+    assert pipeline_signature(a) == pipeline_signature(b)
+    b.add_pipe("sentencizer")
+    assert pipeline_signature(a) != pipeline_signature(b)
+    assert pipeline_signature(a) != pipeline_signature(a, engine_version="9.9.9")
+
+
+def test_schema_and_record_run(db_path):
+    intel = PerformanceIntelligence(db_path)
+    intel.record_run(_record())
+    assert intel.count_runs() == 1
+    cols = {row[1] for row in sqlite3.connect(db_path).execute("PRAGMA table_info(runs)")}
+    expected = {
+        "id", "timestamp", "engine_version", "spacy_version", "model_name", "pipeline_signature",
+        "hw_fingerprint", "mode", "used_bypass", "n_workers", "batch_size", "doc_count",
+        "unique_doc_count", "avg_doc_len", "duration_sec", "throughput_dps", "peak_ram_mb",
+    }
+    assert expected <= cols
+
+
+def test_get_best_config_picks_highest_throughput(db_path):
+    intel = PerformanceIntelligence(db_path)
+    assert intel.get_best_config("fp-test", "sig", "balanced") is None
+    intel.record_run(_record(n_workers=2, batch_size=32, throughput_dps=300.0))
+    intel.record_run(_record(n_workers=4, batch_size=64, throughput_dps=800.0))
+    intel.record_run(_record(n_workers=6, batch_size=128, throughput_dps=900.0))
+    intel.record_run(_record(n_workers=8, batch_size=64, throughput_dps=5000.0, used_bypass=True))
+    assert intel.get_best_config("fp-test", "sig", "balanced") == (6, 128)
+    assert intel.get_best_config("fp-test", "sig", "balanced", max_workers=4) == (4, 64)
+    assert intel.get_best_config("fp-test", "sig", "performance") is None
+
+
+def test_should_bypass_uses_similar_runs_only(db_path):
+    intel = PerformanceIntelligence(db_path)
+    assert intel.should_bypass("fp-test", "sig", 1000, 200.0) is None
+    intel.record_run(_record(used_bypass=True, n_workers=0, throughput_dps=400.0))
+    assert intel.should_bypass("fp-test", "sig", 1000, 200.0) is None  # only one path known
+    intel.record_run(_record(used_bypass=False, throughput_dps=1200.0))
+    assert intel.should_bypass("fp-test", "sig", 1000, 200.0) is False
+    # dissimilar workload (10x smaller): no comparable history
+    assert intel.should_bypass("fp-test", "sig", 100, 200.0) is None
+    intel.record_run(_record(used_bypass=True, doc_count=40, unique_doc_count=40, throughput_dps=900.0))
+    intel.record_run(_record(used_bypass=False, doc_count=40, unique_doc_count=40, throughput_dps=100.0))
+    assert intel.should_bypass("fp-test", "sig", 40, 200.0) is True
+
+
+@pytest.mark.parametrize(
+    "mode, cores, expected",
+    [("conservative", 8, 4), ("balanced", 8, 6), ("performance", 8, 7),
+     ("conservative", 1, 1), ("balanced", 1, 1), ("performance", 1, 1)],
+)
+def test_level1_core_budgets(mode, cores, expected):
+    sched = SmartScheduler(_hw(physical=cores), mode, None, "sig")
+    assert sched.plan_pool(worker_mem_mb=100.0).n_workers == expected
+
+
+def test_level1_ram_budget_caps_workers():
+    # balanced: 65% of 2000 MB free = 1300 MB; minus 10% cache -> 1170 MB -> 2 workers of 500 MB
+    sched = SmartScheduler(_hw(physical=16, free_mb=2000.0), "balanced", None, "sig")
+    plan = sched.plan_pool(worker_mem_mb=500.0)
+    assert plan.n_workers == 2
+    assert plan.ram_budget_mb == pytest.approx(1300.0)
+
+
+def test_level1_uses_history_within_constraints(db_path):
+    intel = PerformanceIntelligence(db_path)
+    intel.record_run(_record(pipeline_signature="sig", n_workers=3, batch_size=48, throughput_dps=999.0))
+    intel.record_run(_record(pipeline_signature="sig", n_workers=12, batch_size=48, throughput_dps=5000.0))
+    sched = SmartScheduler(_hw(physical=8), "balanced", intel, "sig")
+    plan = sched.plan_pool(worker_mem_mb=100.0)
+    assert plan.source == "history"
+    assert plan.n_workers == 3  # 12 workers exceeds the balanced cap (6)
+    assert plan.preferred_batch_size == 48
+
+
+def test_level2_batch_adapts_to_size_length_and_ram():
+    sched = SmartScheduler(_hw(physical=8), "balanced", None, "sig")
+    short = sched.plan_batch(10_000, 50, 4, 16_000, 10_000)
+    long = sched.plan_batch(10_000, 5_000, 4, 16_000, 10_000)
+    assert short > long >= 1
+    few = sched.plan_batch(40, 50, 4, 16_000, 10_000)
+    assert few <= max(MIN_BATCH, -(-40 // (4 * 4)))  # load balancing across workers
+    low_ram = sched.plan_batch(10_000, 5_000, 4, 50, 10_000)
+    assert 1 <= low_ram < long

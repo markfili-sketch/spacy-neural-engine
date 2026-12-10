@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spacy-neural-engine"
+version = "1.0.0"
+description = "Adaptive runtime for spaCy nlp.pipe(): persistent workers, dynamic batching, dedup, LRU cache and SQLite profiling."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["spacy>=3.5,<4", "psutil>=5.9"]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra"

@@ -1,0 +1,201 @@
+"""Performance Intelligence: persistent run history on SQLite."""
+
+from __future__ import annotations
+
+import logging
+import sqlite3
+import time
+from contextlib import closing
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Optional, Tuple
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_DB_PATH = Path.home() / ".cache" / "spacy_neural_engine" / "profiles.db"
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp REAL NOT NULL,
+    engine_version TEXT NOT NULL,
+    spacy_version TEXT NOT NULL,
+    model_name TEXT NOT NULL,
+    pipeline_signature TEXT NOT NULL,
+    hw_fingerprint TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    used_bypass INTEGER NOT NULL,
+    n_workers INTEGER NOT NULL,
+    batch_size INTEGER NOT NULL,
+    doc_count INTEGER NOT NULL,
+    unique_doc_count INTEGER NOT NULL,
+    avg_doc_len REAL NOT NULL,
+    duration_sec REAL NOT NULL,
+    throughput_dps REAL NOT NULL,
+    peak_ram_mb REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_runs_lookup
+    ON runs (hw_fingerprint, pipeline_signature, mode);
+"""
+
+#: Minimum and maximum ratio for a historical batch to count as "similar".
+SIMILARITY_RATIO = 2.0
+
+
+@dataclass
+class RunRecord:
+    """One row of the ``runs`` table (``id`` excluded)."""
+
+    engine_version: str
+    spacy_version: str
+    model_name: str
+    pipeline_signature: str
+    hw_fingerprint: str
+    mode: str
+    used_bypass: bool
+    n_workers: int
+    batch_size: int
+    doc_count: int
+    unique_doc_count: int
+    avg_doc_len: float
+    duration_sec: float
+    throughput_dps: float
+    peak_ram_mb: float
+    timestamp: float = field(default_factory=time.time)
+
+
+class PerformanceIntelligence:
+    """Reads and writes the historical performance profile.
+
+    A short-lived connection is opened per operation: this keeps the object
+    picklable/thread-agnostic and the cost (~0.1 ms) is negligible compared to
+    an NLP run. Every error is logged and swallowed, because profiling must never
+    break document processing.
+
+    Args:
+        db_path: SQLite file path. Defaults to ``~/.cache/spacy_neural_engine/profiles.db``.
+    """
+
+    def __init__(self, db_path: Optional[str | Path] = None) -> None:
+        self.db_path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(self._connect()) as conn, conn:
+            conn.executescript(_SCHEMA)
+
+    def _connect(self) -> sqlite3.Connection:
+        return sqlite3.connect(str(self.db_path), timeout=5.0)
+
+    def record_run(self, record: RunRecord) -> None:
+        """Stores one run with a single INSERT.
+
+        Args:
+            record: Metrics of the finished ``process()`` call.
+        """
+        data = asdict(record)
+        data["used_bypass"] = int(bool(data["used_bypass"]))
+        cols = ", ".join(data)
+        marks = ", ".join(f":{k}" for k in data)
+        try:
+            with closing(self._connect()) as conn, conn:
+                conn.execute(f"INSERT INTO runs ({cols}) VALUES ({marks})", data)
+        except sqlite3.Error as exc:
+            logger.warning("Could not record run in %s: %s", self.db_path, exc)
+
+    def get_best_config(
+        self,
+        hw_fingerprint: str,
+        pipeline_signature: str,
+        mode: str,
+        max_workers: Optional[int] = None,
+    ) -> Optional[Tuple[int, int]]:
+        """Returns the historically best ``(n_workers, batch_size)``.
+
+        Only pool runs (no bypass) are considered; configurations are ranked by
+        mean throughput.
+
+        Args:
+            hw_fingerprint: Hardware fingerprint.
+            pipeline_signature: Pipeline signature.
+            mode: Engine mode.
+            max_workers: Optional upper bound (RAM/core constraint) on ``n_workers``.
+
+        Returns:
+            ``(n_workers, batch_size)`` or ``None`` when no history exists.
+        """
+        query = (
+            "SELECT n_workers, batch_size, AVG(throughput_dps) AS tp FROM runs "
+            "WHERE hw_fingerprint=? AND pipeline_signature=? AND mode=? AND used_bypass=0 "
+        )
+        params: list = [hw_fingerprint, pipeline_signature, mode]
+        if max_workers is not None:
+            query += "AND n_workers<=? "
+            params.append(int(max_workers))
+        query += "GROUP BY n_workers, batch_size ORDER BY tp DESC LIMIT 1"
+        try:
+            with closing(self._connect()) as conn:
+                row = conn.execute(query, params).fetchone()
+        except sqlite3.Error as exc:
+            logger.warning("History lookup failed: %s", exc)
+            return None
+        return (int(row[0]), int(row[1])) if row else None
+
+    def should_bypass(
+        self,
+        hw_fingerprint: str,
+        pipeline_signature: str,
+        doc_count: int,
+        avg_doc_len: float,
+    ) -> Optional[bool]:
+        """Decides from history whether native ``nlp.pipe()`` beats the pool.
+
+        Runs with a similar size (``doc_count`` and ``avg_doc_len`` within a factor
+        :data:`SIMILARITY_RATIO`) are compared via the estimated latency
+        ``doc_count / mean_throughput`` of each execution path.
+
+        Args:
+            hw_fingerprint: Hardware fingerprint.
+            pipeline_signature: Pipeline signature.
+            doc_count: Number of documents that would be processed.
+            avg_doc_len: Average document length in characters.
+
+        Returns:
+            ``True``/``False`` when both paths have history, ``None`` otherwise.
+        """
+        if doc_count <= 0:
+            return True
+        r = SIMILARITY_RATIO
+        avg = max(avg_doc_len, 1.0)
+        query = (
+            "SELECT used_bypass, AVG(throughput_dps), COUNT(*) FROM runs "
+            "WHERE hw_fingerprint=? AND pipeline_signature=? "
+            "AND unique_doc_count BETWEEN ? AND ? AND avg_doc_len BETWEEN ? AND ? "
+            "AND throughput_dps > 0 GROUP BY used_bypass"
+        )
+        params = (
+            hw_fingerprint,
+            pipeline_signature,
+            doc_count / r,
+            doc_count * r,
+            avg / r,
+            avg * r,
+        )
+        try:
+            with closing(self._connect()) as conn:
+                rows = conn.execute(query, params).fetchall()
+        except sqlite3.Error as exc:
+            logger.warning("Bypass lookup failed: %s", exc)
+            return None
+        stats = {bool(row[0]): float(row[1]) for row in rows}
+        if True not in stats or False not in stats:
+            return None
+        native_latency = doc_count / stats[True]
+        pool_latency = doc_count / stats[False]
+        return native_latency <= pool_latency
+
+    def count_runs(self) -> int:
+        """Returns the number of stored runs (diagnostics/testing)."""
+        try:
+            with closing(self._connect()) as conn:
+                return int(conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0])
+        except sqlite3.Error:
+            return 0
