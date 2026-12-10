@@ -128,8 +128,12 @@ class _Worker:
     conn: Connection
     ready: bool = False
     inflight: Set[int] = field(default_factory=set)
+    #: Set when the pool saw this worker fail; it is replaced before the next task.
+    broken: bool = False
 
     def is_dead(self) -> bool:
+        if self.broken:
+            return True
         # The sentinel becomes ready when the process ends, even if someone else
         # (e.g. psutil.wait) already reaped it and exitcode can no longer be read.
         # It can lag a few milliseconds behind the kernel, so /proc is checked too.
@@ -330,6 +334,7 @@ class PersistentWorkerPool:
                 next_pos += 1
 
     def _crash(self, worker: _Worker, reason: str) -> WorkerCrashedError:
+        worker.broken = True
         code = worker.process.exitcode
         logger.error("Worker pid=%s died (%s, exit code %s)", worker.process.pid, reason, code)
         return WorkerCrashedError(f"worker pid={worker.process.pid} died (exit code {code})")
