@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "spacy-neural-engine"
-version = "1.1.0"
+version = "1.2.0"
 description = "Adaptive optimization layer for spaCy nlp.pipe(): persistent workers, adaptive batching, deduplication, smart LRU cache, intelligent bypass and SQLite performance profiles."
 readme = "README.md"
 requires-python = ">=3.10"

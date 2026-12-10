@@ -38,7 +38,19 @@ CREATE TABLE IF NOT EXISTS runs (
 );
 CREATE INDEX IF NOT EXISTS idx_runs_lookup
     ON runs (hw_fingerprint, pipeline_signature, mode);
+CREATE TABLE IF NOT EXISTS worker_memory (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp REAL NOT NULL,
+    hw_fingerprint TEXT NOT NULL,
+    pipeline_signature TEXT NOT NULL,
+    rss_mb REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_worker_memory_lookup
+    ON worker_memory (hw_fingerprint, pipeline_signature);
 """
+
+#: Measurements considered when estimating the RAM of one worker.
+WORKER_MEMORY_WINDOW = 5
 
 _V11_COLUMNS = {
     "workload": "TEXT NOT NULL DEFAULT 'doc'",
@@ -242,6 +254,48 @@ class PerformanceIntelligence:
         native_latency = doc_count / stats[True]
         pool_latency = doc_count / stats[False]
         return native_latency <= pool_latency
+
+    def record_worker_memory(self, hw_fingerprint: str, pipeline_signature: str, rss_mb: float) -> None:
+        """Stores the measured RSS of the largest worker after a pool run.
+
+        Args:
+            hw_fingerprint: Hardware fingerprint.
+            pipeline_signature: Pipeline signature.
+            rss_mb: Resident memory of the biggest worker, in MB.
+        """
+        if rss_mb <= 0:
+            return
+        try:
+            with closing(self._connect()) as conn, conn:
+                conn.execute(
+                    "INSERT INTO worker_memory (timestamp, hw_fingerprint, pipeline_signature, rss_mb) "
+                    "VALUES (?, ?, ?, ?)",
+                    (time.time(), hw_fingerprint, pipeline_signature, float(rss_mb)),
+                )
+        except sqlite3.Error as exc:
+            logger.warning("Could not record worker memory in %s: %s", self.db_path, exc)
+
+    def worker_memory_mb(self, hw_fingerprint: str, pipeline_signature: str) -> Optional[float]:
+        """Measured RAM of one worker: the maximum of the last few measurements.
+
+        Args:
+            hw_fingerprint: Hardware fingerprint.
+            pipeline_signature: Pipeline signature.
+
+        Returns:
+            MB, or ``None`` when this pipeline was never measured on this machine.
+        """
+        query = (
+            "SELECT MAX(rss_mb) FROM (SELECT rss_mb FROM worker_memory "
+            "WHERE hw_fingerprint=? AND pipeline_signature=? ORDER BY id DESC LIMIT ?)"
+        )
+        try:
+            with closing(self._connect()) as conn:
+                row = conn.execute(query, (hw_fingerprint, pipeline_signature, WORKER_MEMORY_WINDOW)).fetchone()
+        except sqlite3.Error as exc:
+            logger.warning("Worker memory lookup failed: %s", exc)
+            return None
+        return float(row[0]) if row and row[0] is not None else None
 
     def count_runs(self) -> int:
         """Returns the number of stored runs (diagnostics/testing)."""

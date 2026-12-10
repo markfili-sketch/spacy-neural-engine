@@ -57,7 +57,7 @@ if __name__ == "__main__":             # required by the "spawn" start method
 | `cache_max_mb` (keyword) | mode budget | cache limit in MB |
 | `bypass_policy` (keyword) | `"auto"` | `always` (native only) / `never` (pool only) |
 | `transfer_tensors` (keyword) | `True` | send `doc.tensor` back from the workers, so `Doc`s are identical to native spaCy; `False` saves IPC when only annotations are needed |
-| `autotune` (keyword) | `True` | try neighbouring worker counts on large workloads and keep the fastest (needs `auto_profile`) |
+| `autotune` (keyword) | `True` | on large workloads, hill-climb over worker counts and keep the fastest (needs `auto_profile`) |
 
 `engine.warmup()` starts the pool ahead of time and returns the seconds spent;
 `engine.init_overhead_sec` is the cost of the constructor.
@@ -70,11 +70,11 @@ Complete examples: [`examples/basic_usage.py`](examples/basic_usage.py),
 | Module | Component | Responsibility |
 |---|---|---|
 | `profiler.py` | ResourceProfiler | physical/logical cores, total/free RAM, CPU architecture, `hw_fingerprint`, `pipeline_signature` (spaCy, engine, model name/version, active pipes) |
-| `scheduler.py` | IntelligentScheduler | level 1: workers within the mode's CPU/RAM budget and the estimated RAM per worker, or the historically fastest; autotune: on workloads of 200+ docs, explores the mode's count and the physical core count, then keeps the one with the best characters/s (pool start-up excluded); level 2: batch from target characters / mean length, ≥8 tasks per worker, reduced when in-flight memory would not fit in free RAM |
+| `scheduler.py` | IntelligentScheduler | level 1: workers within the mode's CPU/RAM budget and the RAM per worker (measured on this machine when available, otherwise estimated from the model size), or the historically fastest; autotune: on workloads of 200+ docs, measures the mode's count and the physical core count, then hill-climbs (best ± 1, down to half the mode's count) and keeps the one with the best characters/s (pool start-up excluded); level 2: batch from target characters / mean length, ≥8 tasks per worker, reduced when in-flight memory would not fit in free RAM |
 | `worker_pool.py` | PersistentWorkerPool | own `spawn` worker processes, each with a private duplex pipe (no shared queue lock, no `multiprocessing.Pool` internals); each worker runs `spacy.load` once (package name or path, never a pickled `nlp`); returns `DocBin` bytes + `doc.tensor` arrays, or extractor results; at most 2 tasks in flight per worker; crash detection via process sentinels; zombie-free shutdown |
 | `memory_manager.py` | MemoryManager | monitors free RAM and halves/clears the cache under pressure |
 | `smart_cache.py` | SmartCache | byte-bounded LRU, key `(text_hash, pipeline_signature, extractor_id)` |
-| `intelligence.py` | PerformanceIntelligence | `runs` table (hardware, versions, model, pipeline, mode, workload type, bypass, workers, batch, doc counts, mean length, duration, pool start-up, throughput, peak RAM); `get_best_config`, `worker_stats`, `should_bypass`; v1.0 databases are migrated automatically |
+| `intelligence.py` | PerformanceIntelligence | `runs` table (hardware, versions, model, pipeline, mode, workload type, bypass, workers, batch, doc counts, mean length, duration, pool start-up, throughput, peak RAM); `worker_memory` table (largest worker RSS after each pool run); `get_best_config`, `worker_stats`, `should_bypass`, `worker_memory_mb`; v1.0/v1.1 databases are migrated automatically |
 | `bypass_manager.py` | BypassManager | native vs pool: explicit policy → history (estimated latency on similar runs) → cold-start heuristic (`<50` docs or `<25,000` chars while the pool is cold) |
 | `input_manager.py` | — | validation, blake2b dedup with inverse map, length sorting, chunking |
 | `adapter.py` | SpacyAdapter | native `nlp.pipe()`, `Doc` reconstruction from `DocBin` with `nlp.vocab` (tensors restored), model source for the workers (installed package when identical, otherwise `nlp.to_disk` into a temp dir), cache codec |
@@ -96,14 +96,14 @@ real metrics, and later runs use them to size the pool and decide the bypass.
 ## Tests
 
 ```bash
-pytest     # 65 tests, ~25 s
+pytest     # 70 tests, ~35 s
 ```
 
 They cover every module: profiler and fingerprint, SQLite schema and queries, all mode budgets,
 batching, LRU and memory limits (also during `process()`), RAM pressure, dedup and ordering,
 independence of duplicated `Doc`s and of the cache, bypass decisions (heuristic, history,
 policies), worker crashes (during a task, while idle, at initialization), extractor errors, no
-zombie processes, autotuning, v1.0 database migration, and outputs identical to native spaCy
+zombie processes, autotuning and hill climbing, measured worker memory, v1.0 database migration, and outputs identical to native spaCy
 (all `it_core_news_sm` annotations and `doc.tensor`/`similarity()` when the model is installed). CI (`.github/workflows/tests.yml`) runs the suite on Python 3.10–3.13 (Linux) and
 3.12 (macOS, Windows), plus a job with the real model and a reduced benchmark.
 
@@ -139,7 +139,8 @@ All tables, including min–max spread, latency, peak RAM, CPU and init overhead
 ## Known limitations
 
 - **Autotune needs a few large runs.** The worker count is learned from real workloads (200+
-  documents): the first runs explore, and a pool resize costs one start-up (about 1 s). In the
+  documents): the first runs explore (two starting points, then one neighbour at a time), and
+  each pool resize costs one start-up (about 1 s). In the
   benchmark this shows as a low minimum in the first scenario (e.g. 405 doc/s vs a 609 median
   for `it_core_news_sm`, 1,000 docs). `conservative` never explores beyond its budget.
 - **Overhead on small batches.** In bypass mode the engine adds hashing, dedup and cache copies:
@@ -154,6 +155,12 @@ All tables, including min–max spread, latency, peak RAM, CPU and init overhead
   time; for one-shot workloads without repetition use `smart_cache=False`. The size of cached
   `Doc`s is estimated, not measured exactly. Extractor results for duplicated texts are the same
   object, not copies.
+- **Worker memory before the first run.** Until a worker has been measured on this machine, its
+  RAM is estimated as `150 MB + 2.5 × model size on disk`, which can be far off: measured on
+  4 cores, `it_core_news_sm` 189 MB estimated vs 195 MB real, `_md` 279 vs 371, `_lg` 1,654 vs
+  932. After the first pool run the real RSS (+15% margin) replaces the estimate, is stored in
+  the history and is used by every later engine; if it lowers the RAM cap, the pool shrinks
+  before the next call.
 - **History.** The native/pool bypass comparison uses the mean throughput of similar runs; while
   only one path exists in the history for a given size, the cold-start heuristic is used.
 - **Tensor transfer cost.** Sending `doc.tensor` back costs extra IPC (about 4 bytes × width per

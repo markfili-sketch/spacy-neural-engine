@@ -44,6 +44,8 @@ MIN_BATCH = 4
 MAX_BATCH = 2_000
 #: Minimum number of tasks per worker, for load balancing.
 TASKS_PER_WORKER = 8
+#: Safety margin applied to a measured worker RSS (workers grow a little with use).
+MEASURED_MEMORY_MARGIN = 1.15
 
 
 @dataclass
@@ -55,11 +57,16 @@ class ExecutionPlan:
         n_workers: Worker processes to spawn.
         ram_budget_mb: RAM usable by workers + cache.
         cache_budget_mb: RAM reserved to the Smart Cache.
-        worker_mem_mb: Estimated RAM per worker.
+        worker_mem_mb: RAM per worker used for sizing (measured or estimated).
         preferred_batch_size: Historically best batch size, if any.
         source: ``"heuristic"``, ``"history"`` or ``"autotune"``.
         candidates: Worker counts the autotuner may try (always includes ``n_workers``).
         ram_cap: Maximum workers that fit in the RAM budget.
+        worker_mem_source: ``"estimated"`` (from the model size on disk) or
+            ``"measured"`` (RSS of real workers on this machine).
+        base_workers: Worker count allowed by the mode's core budget.
+        ram_for_workers_mb: Part of the RAM budget available to workers.
+        override: ``True`` when the user fixed ``n_workers``.
     """
 
     mode: str
@@ -71,6 +78,10 @@ class ExecutionPlan:
     source: str = "heuristic"
     candidates: List[int] = field(default_factory=list)
     ram_cap: int = 1
+    worker_mem_source: str = "estimated"
+    base_workers: int = 1
+    ram_for_workers_mb: float = 0.0
+    override: bool = False
 
 
 class IntelligentScheduler:
@@ -111,12 +122,18 @@ class IntelligentScheduler:
             return max(1, cores - 1)
         return max(1, int(math.floor(cores * self.budget.core_fraction)))
 
-    def plan_pool(self, worker_mem_mb: float, n_workers_override: Optional[int] = None) -> ExecutionPlan:
+    def plan_pool(
+        self,
+        worker_mem_mb: float,
+        n_workers_override: Optional[int] = None,
+        worker_mem_source: str = "estimated",
+    ) -> ExecutionPlan:
         """Sizes the worker pool within the mode's CPU and RAM budgets.
 
         Args:
-            worker_mem_mb: Estimated RAM per worker process.
+            worker_mem_mb: RAM per worker process (measured or estimated).
             n_workers_override: Explicit worker count (still capped by RAM).
+            worker_mem_source: ``"estimated"`` or ``"measured"``.
 
         Returns:
             The :class:`ExecutionPlan`.
@@ -135,6 +152,10 @@ class IntelligentScheduler:
             ram_budget_mb=ram_budget,
             cache_budget_mb=cache_budget,
             worker_mem_mb=worker_mem_mb,
+            worker_mem_source=worker_mem_source,
+            base_workers=max(1, min(core_cap, ram_cap)),
+            ram_for_workers_mb=ram_for_workers,
+            override=n_workers_override is not None,
         )
         plan.ram_cap = ram_cap
         plan.candidates = self.worker_candidates(n_workers, ram_cap) if n_workers_override is None else [n_workers]
@@ -151,6 +172,33 @@ class IntelligentScheduler:
         logger.info("Level-1 plan: %s", plan)
         return plan
 
+    def refit_worker_memory(self, plan: ExecutionPlan, measured_rss_mb: float) -> bool:
+        """Re-sizes the RAM limits of ``plan`` with a measured worker RSS.
+
+        Args:
+            plan: The current plan (updated in place).
+            measured_rss_mb: Largest RSS observed among real workers.
+
+        Returns:
+            ``True`` if ``ram_cap`` changed.
+        """
+        if measured_rss_mb <= 0:
+            return False
+        worker_mem = measured_rss_mb * MEASURED_MEMORY_MARGIN
+        old_cap = plan.ram_cap
+        plan.worker_mem_mb = worker_mem
+        plan.worker_mem_source = "measured"
+        plan.ram_cap = max(1, int(plan.ram_for_workers_mb // max(worker_mem, 1.0)))
+        if plan.override:
+            plan.candidates = [max(1, min(plan.n_workers, plan.ram_cap))]
+        else:
+            base = max(1, min(plan.base_workers, plan.ram_cap))
+            plan.candidates = self.worker_candidates(base, plan.ram_cap)
+        plan.n_workers = max(1, min(plan.n_workers, plan.ram_cap))
+        if plan.ram_cap != old_cap:
+            logger.info("Worker RSS measured at %.0f MB: RAM cap %d -> %d workers", measured_rss_mb, old_cap, plan.ram_cap)
+        return plan.ram_cap != old_cap
+
     def worker_candidates(self, base: int, ram_cap: int) -> List[int]:
         """Worker counts the autotuner may compare.
 
@@ -159,21 +207,29 @@ class IntelligentScheduler:
             ram_cap: Maximum workers that fit in RAM.
 
         Returns:
-            Sorted candidate list; just ``[base]`` without autotuning or in
-            ``conservative`` mode.
+            Sorted starting points (``base`` and the physical-core count); just
+            ``[base]`` without autotuning or in ``conservative`` mode.
+            :meth:`choose_workers` then hill-climbs from the best of them.
         """
         if not self.autotune or self.mode == "conservative":
             return [base]
         upper = max(1, min(self.hardware.physical_cores, ram_cap))
         return sorted({base, max(base, upper)})
 
+    def explore_range(self, candidates: List[int]) -> tuple[int, int]:
+        """Worker counts the hill climb may visit: ``[max(1, min // 2), max]``."""
+        return max(1, min(candidates) // 2), max(candidates)
+
     def choose_workers(self, candidates: List[int], current: int, workload: Optional[str] = None) -> tuple[int, str]:
         """Picks the worker count for a large workload (explore, then exploit).
 
-        A candidate with no recorded pool run is tried first; once every
-        candidate has history, the one with the best mean *characters per second*
-        wins (characters, not documents, so runs with different text lengths
-        compare fairly).
+        The starting candidates are measured first. After that the search
+        hill-climbs: the neighbours (``best - 1``, ``best + 1``) of the fastest
+        count so far are tried while they are inside :meth:`explore_range` and
+        unmeasured. When both neighbours are measured and slower, the best one is
+        kept. Speed is the mean *characters per second* of comparable runs
+        (characters, not documents, so runs with different text lengths compare
+        fairly).
 
         Args:
             candidates: From :meth:`worker_candidates`.
@@ -185,14 +241,22 @@ class IntelligentScheduler:
         """
         if self.intelligence is None or len(candidates) < 2:
             return current, "fixed"
-        stats = self.intelligence.worker_stats(
-            self.hardware.hw_fingerprint, self.pipeline_signature, self.mode, workload
-        )
+        lo, hi = self.explore_range(candidates)
+        stats = {
+            n: cps
+            for n, cps in self.intelligence.worker_stats(
+                self.hardware.hw_fingerprint, self.pipeline_signature, self.mode, workload
+            ).items()
+            if lo <= n <= hi
+        }
         untried = [c for c in candidates if c not in stats]
         if untried:
             choice = current if current in untried else untried[0]
             return choice, f"autotune: exploring n_workers={choice}"
-        best = max(candidates, key=lambda c: stats[c])
+        best = max(stats, key=lambda n: stats[n])
+        for neighbour in (best + 1, best - 1):
+            if lo <= neighbour <= hi and neighbour not in stats:
+                return neighbour, f"autotune: exploring n_workers={neighbour} (next to best {best})"
         return best, f"autotune: n_workers={best} is fastest ({stats[best]:,.0f} chars/s)"
 
     # ------------------------------------------------------------------ level 2
