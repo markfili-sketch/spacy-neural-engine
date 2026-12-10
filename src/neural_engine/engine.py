@@ -23,7 +23,7 @@ from .input_manager import InputManager
 from .intelligence import PerformanceIntelligence, RunRecord
 from .memory_manager import CacheEntry, MemoryManager
 from .profiler import ENGINE_VERSION, HardwareProfile, ResourceProfiler, pipeline_signature
-from .scheduler import VALID_MODES, ExecutionPlan, IntelligentScheduler
+from .scheduler import MEASURED_MEMORY_MARGIN, VALID_MODES, ExecutionPlan, IntelligentScheduler
 from .worker_pool import PersistentWorkerPool, WorkerError
 
 logger = logging.getLogger(__name__)
@@ -56,6 +56,7 @@ class RunMetrics:
         peak_ram_mb: Peak RSS of main process + workers sampled during the call.
         fallback_reason: Set when the pool failed and documents were re-run natively.
         pool_startup_sec: Worker start-up time paid inside this call (cold or resized pool).
+        worker_rss_mb: RSS of the largest worker after the call (0 when the pool was not used).
     """
 
     doc_count: int = 0
@@ -73,6 +74,7 @@ class RunMetrics:
     peak_ram_mb: float = 0.0
     fallback_reason: str = ""
     pool_startup_sec: float = 0.0
+    worker_rss_mb: float = 0.0
 
 
 def _shutdown(pool: PersistentWorkerPool, adapter: SpacyAdapter) -> None:
@@ -154,8 +156,18 @@ class NeuralEngine:
         self.scheduler = IntelligentScheduler(
             self.hardware, mode, self.intelligence, self.pipeline_signature, autotune=autotune
         )
-        worker_mem = self.adapter.estimate_worker_memory_mb()
-        self.plan: ExecutionPlan = self.scheduler.plan_pool(worker_mem, n_workers_override=n_workers)
+        measured = (
+            self.intelligence.worker_memory_mb(self.hardware.hw_fingerprint, self.pipeline_signature)
+            if self.intelligence is not None
+            else None
+        )
+        if measured is not None:
+            worker_mem, mem_source = measured * MEASURED_MEMORY_MARGIN, "measured"
+        else:
+            worker_mem, mem_source = self.adapter.estimate_worker_memory_mb(), "estimated"
+        self.plan: ExecutionPlan = self.scheduler.plan_pool(
+            worker_mem, n_workers_override=n_workers, worker_mem_source=mem_source
+        )
 
         cache_mb = cache_max_mb if cache_max_mb is not None else self.plan.cache_budget_mb
         min_free = self.hardware.total_ram_mb * (1.0 - self.scheduler.budget.ram_fraction) * 0.5
@@ -207,6 +219,7 @@ class NeuralEngine:
         if self._extractor_picklable and self.pool_enabled:
             self.pool.ensure_ready()
             list(self.pool.map_chunks([["warmup"]] * self.pool.n_workers))
+            self._measure_workers()
         return time.perf_counter() - t0
 
     # ------------------------------------------------------------- main API
@@ -275,6 +288,9 @@ class NeuralEngine:
                         self.pool.resize(target)
                     if why != "fixed":
                         metrics.bypass_reason += f"; {why}"
+                if self.pool.n_workers > self.plan.ram_cap:
+                    metrics.bypass_reason += f"; RAM cap: n_workers={self.plan.ram_cap}"
+                    self.pool.resize(self.plan.ram_cap)
                 avg_missing = missing_chars / len(missing)
                 batch = self.scheduler.plan_batch(
                     len(missing),
@@ -301,6 +317,7 @@ class NeuralEngine:
                         fresh.update(zip(idx_chunk, values))
                         done += 1
                         peak = max(peak, ResourceProfiler.process_tree_rss_mb([own_pid, *self.pool.worker_pids()]))
+                    metrics.worker_rss_mb = self._measure_workers()
                 except WorkerError as exc:
                     self._pool_failures += 1
                     self.pool.close(timeout=2.0, force=True)
@@ -346,6 +363,19 @@ class NeuralEngine:
     @property
     def _workload(self) -> str:
         return "doc" if self.extractor is None else "extractor"
+
+    def _measure_workers(self) -> float:
+        """Measures the largest worker RSS, stores it and refits the RAM limits."""
+        rss = ResourceProfiler.max_rss_mb(self.pool.worker_pids())
+        if rss <= 0:
+            return 0.0
+        if self.intelligence is not None:
+            self.intelligence.record_worker_memory(self.hardware.hw_fingerprint, self.pipeline_signature, rss)
+        # only grow the per-worker figure within a session: a later, smaller sample
+        # (fresh worker) must not loosen a limit set by a bigger one
+        if self.plan.worker_mem_source != "measured" or rss * MEASURED_MEMORY_MARGIN > self.plan.worker_mem_mb:
+            self.scheduler.refit_worker_memory(self.plan, rss)
+        return rss
 
     def _check_open(self) -> None:
         if self._closed:

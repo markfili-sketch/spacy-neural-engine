@@ -24,7 +24,7 @@ def _alive(pids):
 
 
 def test_version_and_exports():
-    assert neural_engine.__version__ == "1.1.0"
+    assert neural_engine.__version__ == "1.2.0"
     assert neural_engine.NeuralEngine is NeuralEngine
 
 
@@ -154,9 +154,11 @@ def test_generator_input_and_empty_input(nlp):
         assert [d.text for d in out] == ["a b", "c"]
 
 
-def test_engine_autotune_resizes_pool_and_records_fair_runs(nlp, db_path):
+def test_engine_autotune_resizes_pool_and_records_fair_runs(nlp, db_path, monkeypatch):
     with NeuralEngine(nlp, db_path=db_path, n_workers=1, bypass_policy="never", smart_cache=False) as eng:
         eng.plan.candidates = [1, 2]  # as the scheduler would propose on a 2+ core machine
+        # keep the hand-made candidates: the RAM refit would rebuild them from n_workers=1
+        monkeypatch.setattr(eng.scheduler, "refit_worker_memory", lambda plan, rss: False)
         eng.process(make_texts(250))
         assert eng.last_metrics.n_workers == 1 and "exploring n_workers=1" in eng.last_metrics.bypass_reason
         assert eng.last_metrics.pool_startup_sec > 0  # cold pool: start-up measured separately
@@ -168,3 +170,25 @@ def test_engine_autotune_resizes_pool_and_records_fair_runs(nlp, db_path):
         assert "fastest" in eng.last_metrics.bypass_reason
         stats = eng.intelligence.worker_stats(eng.hardware.hw_fingerprint, eng.pipeline_signature, "balanced", "doc")
         assert set(stats) == {1, 2}
+
+
+def test_engine_measures_worker_memory_and_reuses_it(nlp, db_path):
+    with NeuralEngine(nlp, db_path=db_path, n_workers=1, bypass_policy="never", smart_cache=False) as eng:
+        assert eng.plan.worker_mem_source == "estimated"
+        eng.process(make_texts(60))
+        rss = eng.last_metrics.worker_rss_mb
+        assert rss > 0 and eng.plan.worker_mem_source == "measured"
+        assert eng.intelligence.worker_memory_mb(eng.hardware.hw_fingerprint, eng.pipeline_signature) == rss
+    with NeuralEngine(nlp, db_path=db_path, n_workers=1) as eng2:
+        assert eng2.plan.worker_mem_source == "measured"
+        assert eng2.plan.worker_mem_mb == pytest.approx(rss * 1.15)
+
+
+def test_engine_shrinks_pool_to_ram_cap(nlp, db_path):
+    with NeuralEngine(nlp, db_path=db_path, n_workers=2, bypass_policy="never", smart_cache=False) as eng:
+        eng.process(make_texts(40))
+        assert eng.last_metrics.n_workers == 2
+        eng.plan.ram_cap = 1  # as if a worker had been measured far bigger than estimated
+        eng.process(make_texts(40, start=500))
+        assert eng.last_metrics.n_workers == 1 and "RAM cap" in eng.last_metrics.bypass_reason
+        assert len(eng.pool.worker_pids()) == 1

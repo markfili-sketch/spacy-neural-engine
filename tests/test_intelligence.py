@@ -154,7 +154,10 @@ def test_autotune_explores_then_exploits(db_path):
     assert n == 4 and "fastest" in why
     # fairness: compares characters/s, not docs/s
     intel.record_run(_record(n_workers=3, throughput_dps=300.0, avg_doc_len=2000.0))
-    assert sched.choose_workers(plan.candidates, 4)[0] == 3
+    n, why = sched.choose_workers(plan.candidates, 4)
+    assert n == 2 and "next to best 3" in why  # hill climb: 3 is now best, its free neighbour is tried
+    intel.record_run(_record(n_workers=2, throughput_dps=100.0, avg_doc_len=200.0))
+    assert sched.choose_workers(plan.candidates, 2)[0] == 3
     # a new engine starts directly from the best historical configuration
     assert SmartScheduler(_hw(physical=4), "balanced", intel, "sig", autotune=True).plan_pool(100.0).source == "history"
 
@@ -186,3 +189,46 @@ def test_v10_database_is_migrated(db_path):
     assert intel.count_runs() == 2
     assert intel.worker_stats("fp-test", "sig", "balanced", workload="doc") == {2: 100.0}
     assert set(intel.worker_stats("fp-test", "sig", "balanced", workload="extractor")) == {4}
+
+
+def test_autotune_hill_climbs_from_the_best_candidate(db_path):
+    intel = PerformanceIntelligence(db_path)
+    sched = SmartScheduler(_hw(physical=16), "balanced", intel, "sig", autotune=True)
+    plan = sched.plan_pool(worker_mem_mb=100.0)
+    assert plan.candidates == [12, 16] and sched.explore_range(plan.candidates) == (6, 16)
+    intel.record_run(_record(n_workers=12, throughput_dps=10.0, avg_doc_len=100.0))  # 1000 chars/s
+    intel.record_run(_record(n_workers=16, throughput_dps=8.0, avg_doc_len=100.0))
+    assert sched.choose_workers(plan.candidates, 16)[0] == 13
+    intel.record_run(_record(n_workers=13, throughput_dps=9.0, avg_doc_len=100.0))
+    assert sched.choose_workers(plan.candidates, 13)[0] == 11
+    intel.record_run(_record(n_workers=11, throughput_dps=9.5, avg_doc_len=100.0))
+    n, why = sched.choose_workers(plan.candidates, 11)
+    assert n == 12 and "fastest" in why
+    # runs outside the explore range are ignored
+    intel.record_run(_record(n_workers=2, throughput_dps=999.0, avg_doc_len=100.0))
+    assert sched.choose_workers(plan.candidates, 12)[0] == 12
+
+
+def test_refit_with_measured_worker_memory():
+    sched = SmartScheduler(_hw(physical=8, free_mb=16_000.0), "balanced", None, "sig")
+    plan = sched.plan_pool(worker_mem_mb=100.0)
+    assert plan.worker_mem_source == "estimated" and plan.n_workers == 6 and plan.ram_cap > 6
+    assert sched.refit_worker_memory(plan, 4_000.0)
+    assert plan.worker_mem_source == "measured" and plan.worker_mem_mb == pytest.approx(4_600.0)
+    assert plan.ram_cap == 2 and plan.n_workers == 2 and plan.candidates == [2]
+    fixed = sched.plan_pool(worker_mem_mb=100.0, n_workers_override=5)
+    sched.refit_worker_memory(fixed, 4_000.0)
+    assert fixed.n_workers == 2 and fixed.candidates == [2]
+
+
+def test_worker_memory_history(db_path):
+    intel = PerformanceIntelligence(db_path)
+    assert intel.worker_memory_mb("fp", "sig") is None
+    for mb in (300.0, 500.0, 320.0):
+        intel.record_worker_memory("fp", "sig", mb)
+    intel.record_worker_memory("fp", "other", 900.0)
+    intel.record_worker_memory("fp", "sig", 0.0)  # ignored
+    assert intel.worker_memory_mb("fp", "sig") == 500.0
+    for _ in range(5):  # only the most recent measurements count
+        intel.record_worker_memory("fp", "sig", 310.0)
+    assert intel.worker_memory_mb("fp", "sig") == 310.0

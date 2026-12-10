@@ -15,7 +15,7 @@ if TYPE_CHECKING:  # pragma: no cover
 
 logger = logging.getLogger(__name__)
 
-ENGINE_VERSION = "1.1.0"
+ENGINE_VERSION = "1.2.0"
 _MB = 1024 * 1024
 _GB = 1024 * 1024 * 1024
 
@@ -105,6 +105,24 @@ class ResourceProfiler:
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                 continue
         return total / _MB
+
+    @staticmethod
+    def max_rss_mb(pids: Iterable[int]) -> float:
+        """Largest RSS among the given processes, ignoring the ones that vanished.
+
+        Args:
+            pids: Process ids to measure.
+
+        Returns:
+            Resident memory of the biggest process in MB (0 when none is alive).
+        """
+        best = 0
+        for pid in pids:
+            try:
+                best = max(best, psutil.Process(pid).memory_info().rss)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+        return best / _MB
 
 
 def pipeline_signature(nlp: "Language", engine_version: str = ENGINE_VERSION) -> str:
