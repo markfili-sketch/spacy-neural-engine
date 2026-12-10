@@ -149,7 +149,7 @@ class Row:
     peak_ram_mb: float
     cpu_pct: float
     bypass: str
-    identical: str = "rif."
+    identical: str = "ref."
     notes: str = ""
 
 
@@ -185,11 +185,11 @@ def measure(scenario: str, runner: str, texts: List[str], fn: Callable[[], Any],
 def engine_notes(engine: NeuralEngine, warm_before: bool) -> tuple[str, str]:
     m = engine.last_metrics
     assert m is not None
-    notes = (f"pool {'caldo' if warm_before else 'freddo'}, workers={m.n_workers}, batch={m.batch_size}, "
-             f"unici={m.unique_doc_count}, cache hit={m.cache_hits}; {m.bypass_reason}")
+    notes = (f"pool {'warm' if warm_before else 'cold'}, workers={m.n_workers}, batch={m.batch_size}, "
+             f"unique={m.unique_doc_count}, cache hits={m.cache_hits}; {m.bypass_reason}")
     if m.fallback_reason:
         notes += f"; FALLBACK: {m.fallback_reason}"
-    return ("sì" if m.used_bypass else "no"), notes
+    return ("yes" if m.used_bypass else "no"), notes
 
 
 def bypass_overhead_rows(nlp: Language, engines: Dict[str, NeuralEngine], repeats: int) -> List[Row]:
@@ -201,22 +201,22 @@ def bypass_overhead_rows(nlp: Language, engines: Dict[str, NeuralEngine], repeat
     """
     import statistics
 
-    timings: Dict[str, List[float]] = {"spaCy nativo": []}
+    timings: Dict[str, List[float]] = {"native spaCy": []}
     timings.update({label: [] for label in engines})
     for r in range(repeats):
         for k, label in enumerate(timings):
             texts = make_dataset(30, 10_000 + 100 * r + k, mix="short")
-            fn = (lambda: list(nlp.pipe(texts))) if label == "spaCy nativo" else (lambda: engines[label].process(texts))
+            fn = (lambda: list(nlp.pipe(texts))) if label == "native spaCy" else (lambda: engines[label].process(texts))
             t0 = time.perf_counter()
             fn()
             timings[label].append(time.perf_counter() - t0)
-    base = statistics.median(timings["spaCy nativo"])
+    base = statistics.median(timings["native spaCy"])
     rows = []
     for label, ts in timings.items():
         med = statistics.median(ts)
-        bypass = "n/a" if label == "spaCy nativo" else engine_notes(engines[label], False)[0]
+        bypass = "n/a" if label == "native spaCy" else engine_notes(engines[label], False)[0]
         rows.append(Row("small: mediana", label, 30, med, 30 / med, 1000 * med / 30, 0, 0, bypass,
-                        identical="-", notes=f"mediana di {repeats} lotti diversi; {100 * (med / base - 1):+.1f}% vs nativo"))
+                        identical="-", notes=f"median of {repeats} different batches; {100 * (med / base - 1):+.1f}% vs native"))
     return rows
 
 
@@ -239,16 +239,16 @@ def to_markdown(rows: List[Row]) -> str:
     for scenario in dict.fromkeys(r.scenario for r in rows):
         sub = [r for r in rows if r.scenario == scenario]
         if scenario == "init":
-            lines.append("\n### Overhead di inizializzazione\n")
-            lines.append("| Componente | Tempo (s) | Note |")
+            lines.append("\n### Initialization overhead\n")
+            lines.append("| Component | Time (s) | Notes |")
             lines.append("|---|---:|---|")
             lines.extend(f"| {r.runner} | {r.seconds:.3f} | {r.notes} |" for r in sub)
             continue
-        title = ("Scenario: small, overhead del bypass (mediana, RAM/CPU non misurate)" if scenario == "small: mediana"
-                 else f"Scenario: {scenario} ({sub[0].n_docs} documenti)")
+        title = ("Scenario: small, bypass overhead (median, RAM/CPU not measured)" if scenario == "small: mediana"
+                 else f"Scenario: {scenario} ({sub[0].n_docs} documents)")
         lines.append(f"\n### {title}\n")
-        lines.append("| Runner | Tempo totale (s) | Throughput (doc/s) | Latenza media (ms/doc) | Picco RAM (MB) "
-                     "| CPU % | Bypass | Output identico | Note |")
+        lines.append("| Runner | Total time (s) | Throughput (doc/s) | Avg latency (ms/doc) | Peak RAM (MB) "
+                     "| CPU % | Bypass | Identical output | Notes |")
         lines.append("|---|---:|---:|---:|---:|---:|:---:|:---:|---|")
         for r in sub:
             lines.append(f"| {r.runner} | {r.seconds:.3f} | {r.throughput:,.0f} | {r.latency_ms:.3f} | "
@@ -276,27 +276,27 @@ def main(argv: Optional[List[str]] = None) -> int:
     model_load = time.perf_counter() - t0
     hw = psutil.cpu_count(logical=False), psutil.cpu_count(), psutil.virtual_memory().total / 1024**3
     header = (f"# spaCy Neural Engine v1.0 – benchmark\n\n"
-              f"- Modello: `{nlp.meta.get('lang')}_{nlp.meta.get('name')}` {nlp.meta.get('version')} "
-              f"(pipeline: {', '.join(nlp.pipe_names) or 'vuota'})\n"
+              f"- Model: `{nlp.meta.get('lang')}_{nlp.meta.get('name')}` {nlp.meta.get('version')} "
+              f"(pipeline: {', '.join(nlp.pipe_names) or 'empty'})\n"
               f"- spaCy {spacy.__version__}, Python {sys.version.split()[0]}\n"
-              f"- Hardware: {hw[0]} core fisici / {hw[1]} logici, {hw[2]:.1f} GB RAM\n"
+              f"- Hardware: {hw[0]} physical / {hw[1]} logical cores, {hw[2]:.1f} GB RAM\n"
               f"- NeuralEngine mode=`{args.mode}`; baseline multiprocessing n_process={args.n_process}\n"
-              f"- Dataset sintetici riproducibili (seed fissi); una misura per riga, nessuna media su ripetizioni\n"
-              f"- CPU % = utilizzo medio di sistema (100% = tutti i core) durante la misura\n"
-              f"- Output identico = stessi token, POS, tag, lemmi, dipendenze, morfologia, entità e frasi "
-              f"(o stesso risultato dell'extractor) rispetto a spaCy nativo\n")
+              f"- Reproducible synthetic datasets (fixed seeds); one measurement per row, no averaging over repetitions\n"
+              f"- CPU % = average system-wide utilization (100% = all cores) during the measurement\n"
+              f"- Identical output = same tokens, POS, tags, lemmas, dependencies, morphology, entities and sentences "
+              f"(or same extractor result) as native spaCy\n")
     print(header, flush=True)
 
     tmpdir = tempfile.TemporaryDirectory(prefix="ne_bench_")
     db_path = args.db_path or str(Path(tmpdir.name) / "profiles.db")
-    rows: List[Row] = [Row("init", "spacy.load del modello (comune a tutti)", 0, model_load, 0, 0, 0, 0, "-",
+    rows: List[Row] = [Row("init", "spacy.load of the model (shared by all)", 0, model_load, 0, 0, 0, 0, "-",
                            notes=args.model)]
     probe = ["Ciao a tutti."] * (args.n_process * 2)
     t0 = time.perf_counter()
     list(nlp.pipe(probe, n_process=args.n_process))
-    rows.append(Row("init", f"spaCy n_process={args.n_process}: avvio processi a ogni chiamata", 0,
+    rows.append(Row("init", f"spaCy n_process={args.n_process}: process start-up on every call", 0,
                     time.perf_counter() - t0, 0, 0, 0, 0, "-",
-                    notes=f"{len(probe)} frasi brevi; costo pagato a ogni nlp.pipe(n_process=...)"))
+                    notes=f"{len(probe)} short sentences; paid on every nlp.pipe(n_process=...)"))
     engines: Dict[str, NeuralEngine] = {
         "NeuralEngine (Doc)": NeuralEngine(nlp, mode=args.mode, db_path=db_path),
         "NeuralEngine (extractor)": NeuralEngine(nlp, mode=args.mode, extractor=extract_entities_lemmas,
@@ -306,24 +306,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         engines[f"NeuralEngine (Doc, n_workers={args.extra_workers})"] = NeuralEngine(
             nlp, mode=args.mode, db_path=db_path, n_workers=args.extra_workers)
     for label, eng in engines.items():
-        rows.append(Row("init", f"{label}: costruttore", 0, eng.init_overhead_sec, 0, 0, 0, 0, "-",
-                        notes="profilazione hardware, SQLite, piano, sorgente modello"))
+        rows.append(Row("init", f"{label}: constructor", 0, eng.init_overhead_sec, 0, 0, 0, 0, "-",
+                        notes="hardware profiling, SQLite, planning, model source"))
     try:
         for seed, scenario in enumerate(s.strip() for s in args.scenarios.split(",")):
             texts = SCENARIOS[scenario](seed + 1)
             if scenario != "small" and not any(e.is_pool_warm for e in engines.values()):
                 for label, eng in engines.items():
                     startup = eng.warmup()
-                    rows.append(Row("init", f"{label}: avvio pool persistente (una tantum)", 0, startup,
+                    rows.append(Row("init", f"{label}: persistent pool start-up (one-off)", 0, startup,
                                     0, 0, 0, 0, "-", notes=f"{eng.pool.n_workers} worker spawn + spacy.load"))
                 print(to_markdown([r for r in rows if r.scenario == "init"]), flush=True)
             if scenario == "small" and args.small_repeats > 0:
                 rows.extend(bypass_overhead_rows(nlp, engines, args.small_repeats))
-            print(f"-> {scenario}: {len(texts)} documenti, {len(set(texts))} unici", flush=True)
+            print(f"-> {scenario}: {len(texts)} documents, {len(set(texts))} unique", flush=True)
             pools = {label: set(e.pool.worker_pids()) for label, e in engines.items()}
             all_pool_pids = set().union(*pools.values())
 
-            row, out = measure(scenario, "spaCy nativo", texts, lambda: list(nlp.pipe(texts)), all_pool_pids)
+            row, out = measure(scenario, "native spaCy", texts, lambda: list(nlp.pipe(texts)), all_pool_pids)
             ref_docs = [doc_signature(d) for d in out]
             ref_ext = [extract_entities_lemmas(d) for d in out]
             del out
@@ -331,20 +331,20 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             row, out = measure(scenario, f"spaCy n_process={args.n_process}", texts,
                                lambda: list(nlp.pipe(texts, n_process=args.n_process)), all_pool_pids)
-            row.identical = "sì" if [doc_signature(d) for d in out] == ref_docs else "NO"
+            row.identical = "yes" if [doc_signature(d) for d in out] == ref_docs else "NO"
             del out
             rows.append(row)
 
             runs = list(engines.items())
             if scenario == "duplicated":
-                runs.append(("NeuralEngine (Doc), 2ª passata stesso input", engines["NeuralEngine (Doc)"]))
+                runs.append(("NeuralEngine (Doc), 2nd pass same input", engines["NeuralEngine (Doc)"]))
             for label, eng in runs:
                 warm = eng.is_pool_warm
                 own = next(k for k, v in engines.items() if v is eng)
                 row, out = measure(scenario, label, texts, lambda: eng.process(texts), all_pool_pids - pools[own])
                 row.bypass, row.notes = engine_notes(eng, warm)
                 got = out if eng.extractor is not None else [doc_signature(d) for d in out]
-                row.identical = "sì" if got == (ref_ext if eng.extractor is not None else ref_docs) else "NO"
+                row.identical = "yes" if got == (ref_ext if eng.extractor is not None else ref_docs) else "NO"
                 del out
                 rows.append(row)
             print(to_markdown([r for r in rows if r.scenario == scenario]), flush=True)
@@ -356,7 +356,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     report = header + to_markdown(rows) + "\n"
     if args.output:
         Path(args.output).write_text(report, encoding="utf-8")
-        print(f"\nReport scritto in {args.output}")
+        print(f"\nReport written to {args.output}")
     return 0
 
 
