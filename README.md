@@ -110,32 +110,43 @@ zombie processes, autotuning, v1.0 database migration, and outputs identical to 
 ## Benchmarks
 
 ```bash
-python benchmarks/run_benchmarks.py --output benchmarks/RESULTS.md
+python benchmarks/run_benchmarks.py --models it_core_news_sm,it_core_news_md,it_core_news_lg \
+    --repeats 3 --output benchmarks/RESULTS.md
 ```
 
-Compares native spaCy, `nlp.pipe(n_process=4)` and NeuralEngine (Doc, extractor and
-`n_workers=4`) on reproducible synthetic datasets (small 30, medium 1,000, large 5,000,
-duplicated 3,000 at 50%). It measures wall time, throughput, mean latency per document, peak RAM
-(process + children), system CPU %, initialization overhead, and checks that the output is
-identical to native spaCy. Measured results: [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md).
+Compares native spaCy, `nlp.pipe(n_process=4)` and NeuralEngine (Doc output and extractor) on
+reproducible synthetic datasets (small 30, medium 1,000, large 5,000, duplicated 3,000 at 50%).
+Each scenario runs several times on different datasets of the same shape; the report gives the
+median and min–max throughput, mean latency per document, peak RAM (process + children), system
+CPU %, initialization overhead, and checks that every output is identical to native spaCy.
 
-Throughput (doc/s) from that run, 4 physical cores, `it_core_news_sm`:
+Median throughput (doc/s) over 3 repetitions, 4 physical cores, `balanced` mode with autotune
+(it settled on 4 workers on this machine). Every engine output is verified identical to native
+spaCy, `doc.tensor` included:
 
-| Scenario | Native | `n_process=4` | Engine, 3 workers (`balanced`) | Engine, `n_workers=4` |
-|---|---:|---:|---:|---:|
-| Medium (1,000) | 193 | 445 | 439 | 557 |
-| Large (5,000) | 191 | 570 | 459 | 599 |
-| Duplicated (3,000, 50%) | 173 | 488 | 938 | 1,147 |
+| Model | Scenario | Native | `n_process=4` | Engine (Doc) | Engine (extractor) |
+|---|---|---:|---:|---:|---:|
+| `it_core_news_sm` | 5,000 docs | 256 | 741 | 790 | 862 |
+| `it_core_news_sm` | 3,000 docs, 50% duplicates | 288 | 754 | 1,664 | 1,992 |
+| `it_core_news_md` | 5,000 docs | 240 | 685 | 727 | 804 |
+| `it_core_news_md` | 3,000 docs, 50% duplicates | 229 | 660 | 1,470 | 1,656 |
+| `it_core_news_lg` | 5,000 docs | 258 | 708 | 744 | 839 |
+| `it_core_news_lg` | 3,000 docs, 50% duplicates | 243 | 665 | 1,378 | 1,713 |
+
+All tables, including min–max spread, latency, peak RAM, CPU and init overhead:
+[`benchmarks/RESULTS.md`](benchmarks/RESULTS.md).
 
 ## Known limitations
 
-- **Modes and core count.** `balanced` and `performance` leave at least one core to the main
-  process: on 4 cores they use 3 workers and, without duplicates, are slower than `n_process=4`
-  (large: 459 vs 570 doc/s in the reference run). With `n_workers=4` the engine beats
-  `n_process=4` (599 doc/s). The clear win comes with repeated/duplicated inputs and repeated
-  calls, thanks to dedup, the cache and the persistent pool.
+- **Autotune needs a few large runs.** The worker count is learned from real workloads (200+
+  documents): the first runs explore, and a pool resize costs one start-up (about 1 s). In the
+  benchmark this shows as a low minimum in the first scenario (e.g. 405 doc/s vs a 609 median
+  for `it_core_news_sm`, 1,000 docs). `conservative` never explores beyond its budget.
 - **Overhead on small batches.** In bypass mode the engine adds hashing, dedup and cache copies:
-  about +5% over native `nlp.pipe()` on the median of 15 batches of 30 documents.
+  +5–9% over native `nlp.pipe()` on the median of 15 batches of 30 documents.
+- **Single benchmark machine.** All numbers come from one 4-core Linux machine with Italian
+  pipelines and synthetic news-like text; results on other hardware, languages and text
+  distributions may differ. Contributions of benchmark runs are welcome.
 - **Pool start-up.** About 1 s once per engine (spawn + `spacy.load` in every worker); the bypass
   avoids it for small workloads while the pool is cold. With `spawn`, the main script must use
   `if __name__ == "__main__":`.
@@ -143,9 +154,10 @@ Throughput (doc/s) from that run, 4 physical cores, `it_core_news_sm`:
   time; for one-shot workloads without repetition use `smart_cache=False`. The size of cached
   `Doc`s is estimated, not measured exactly. Extractor results for duplicated texts are the same
   object, not copies.
-- **History.** The native/pool comparison uses the mean throughput of similar runs and does not
-  model pool start-up cost; while only one path exists in the history for a given size, the
-  cold-start heuristic is used.
+- **History.** The native/pool bypass comparison uses the mean throughput of similar runs; while
+  only one path exists in the history for a given size, the cold-start heuristic is used.
+- **Tensor transfer cost.** Sending `doc.tensor` back costs extra IPC (about 4 bytes × width per
+  token); pass `transfer_tensors=False` if you only need annotations.
 - **Scope.** No GPU support, no distributed computing, no ML-based scheduling.
 
 ## License
