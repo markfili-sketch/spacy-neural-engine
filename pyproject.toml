@@ -1,20 +1,48 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "spacy-neural-engine"
 version = "1.0.0"
-description = "Adaptive runtime for spaCy nlp.pipe(): persistent workers, dynamic batching, dedup, LRU cache and SQLite profiling."
+description = "Adaptive optimization layer for spaCy nlp.pipe(): persistent workers, adaptive batching, deduplication, smart LRU cache, intelligent bypass and SQLite performance profiles."
 readme = "README.md"
 requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "markfili-sketch" }]
+keywords = ["spacy", "nlp", "multiprocessing", "performance", "batching", "caching"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Text Processing :: Linguistic",
+    "Typing :: Typed",
+]
 dependencies = ["spacy>=3.5,<4", "psutil>=5.9"]
+
+[project.urls]
+Homepage = "https://github.com/markfili-sketch/spacy-neural-engine"
+Repository = "https://github.com/markfili-sketch/spacy-neural-engine"
+Issues = "https://github.com/markfili-sketch/spacy-neural-engine/issues"
+Benchmarks = "https://github.com/markfili-sketch/spacy-neural-engine/blob/main/benchmarks/RESULTS.md"
 
 [project.optional-dependencies]
 test = ["pytest>=7"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+neural_engine = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

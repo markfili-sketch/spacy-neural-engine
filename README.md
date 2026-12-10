@@ -13,9 +13,15 @@ the tests and in the benchmarks) and never pay the pool overhead when it does no
 ## Installation
 
 ```bash
+pip install spacy-neural-engine
+python -m spacy download it_core_news_sm   # optional: any spaCy model works
+```
+
+From source (with test dependencies):
+
+```bash
 git clone https://github.com/markfili-sketch/spacy-neural-engine && cd spacy-neural-engine
 python -m pip install -e ".[test]"
-python -m spacy download it_core_news_sm   # optional: real-model tests and realistic benchmarks
 ```
 
 Requirements: Python ≥ 3.10, `spacy>=3.5,<4`, `psutil`. `pytest` for the tests only.
@@ -145,3 +151,7 @@ Throughput (doc/s) from that run, 4 physical cores, `it_core_news_sm`:
 - **`multiprocessing` internals.** Crash detection and the task-queue lock recovery rely on
   internal attributes of CPython's `multiprocessing.Pool` (`_pool`, `_inqueue._rlock`).
 - **Scope.** No GPU support, no distributed computing, no ML-based scheduling.
+
+## License
+
+[MIT](LICENSE)
