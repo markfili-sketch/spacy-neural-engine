@@ -30,7 +30,11 @@ def test_crash_is_detected_instead_of_hanging(nlp):
         try:
             with pytest.raises(WorkerCrashedError):
                 list(pool.map_chunks([["ok"], ["CRASH now"], ["ok again"]]))
-            assert not pool.is_warm  # torn down after the crash
+            before = set(pool.worker_pids())
+            # the dead worker is replaced on the next call; the survivor keeps running
+            out = list(pool.map_chunks([["uno"], ["due tre"]]))
+            assert [r.payload for r in out] == [[1], [2]]
+            assert len(pool.worker_pids()) == 2 and before <= set(pool.worker_pids())
         finally:
             pool.close()
 

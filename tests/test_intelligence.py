@@ -128,3 +128,61 @@ def test_level2_batch_adapts_to_size_length_and_ram():
     assert few <= max(MIN_BATCH, -(-40 // (4 * 4)))  # load balancing across workers
     low_ram = sched.plan_batch(10_000, 5_000, 4, 50, 10_000)
     assert 1 <= low_ram < long
+
+
+def test_autotune_candidates_by_mode():
+    hw = _hw(physical=4)
+    assert SmartScheduler(hw, "balanced", None, "sig", autotune=True).worker_candidates(3, 10) == [3]  # no history store
+    intel_free = PerformanceIntelligence.__new__(PerformanceIntelligence)  # never queried here
+    assert SmartScheduler(hw, "balanced", intel_free, "sig", autotune=True).worker_candidates(3, 10) == [3, 4]
+    assert SmartScheduler(hw, "balanced", intel_free, "sig", autotune=True).worker_candidates(3, 3) == [3]  # RAM cap
+    assert SmartScheduler(hw, "conservative", intel_free, "sig", autotune=True).worker_candidates(2, 10) == [2]
+    assert SmartScheduler(hw, "balanced", intel_free, "sig", autotune=False).worker_candidates(3, 10) == [3]
+
+
+def test_autotune_explores_then_exploits(db_path):
+    intel = PerformanceIntelligence(db_path)
+    sched = SmartScheduler(_hw(physical=4), "balanced", intel, "sig", autotune=True)
+    plan = sched.plan_pool(worker_mem_mb=100.0)
+    assert plan.n_workers == 3 and plan.candidates == [3, 4]
+    assert sched.choose_workers(plan.candidates, 3)[0] == 3  # current one is untried: measure it first
+    intel.record_run(_record(n_workers=3, throughput_dps=450.0, avg_doc_len=200.0))
+    n, why = sched.choose_workers(plan.candidates, 3)
+    assert n == 4 and "exploring" in why
+    intel.record_run(_record(n_workers=4, throughput_dps=600.0, avg_doc_len=200.0))
+    n, why = sched.choose_workers(plan.candidates, 4)
+    assert n == 4 and "fastest" in why
+    # fairness: compares characters/s, not docs/s
+    intel.record_run(_record(n_workers=3, throughput_dps=300.0, avg_doc_len=2000.0))
+    assert sched.choose_workers(plan.candidates, 4)[0] == 3
+    # a new engine starts directly from the best historical configuration
+    assert SmartScheduler(_hw(physical=4), "balanced", intel, "sig", autotune=True).plan_pool(100.0).source == "history"
+
+
+def test_worker_stats(db_path):
+    intel = PerformanceIntelligence(db_path)
+    intel.record_run(_record(n_workers=2, throughput_dps=100.0, avg_doc_len=10.0))
+    intel.record_run(_record(n_workers=2, throughput_dps=300.0, avg_doc_len=10.0))
+    intel.record_run(_record(n_workers=0, used_bypass=True, throughput_dps=999.0))
+    assert intel.worker_stats("fp-test", "sig", "balanced") == {2: 2000.0}
+
+
+def test_v10_database_is_migrated(db_path):
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE runs (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp REAL, engine_version TEXT, "
+        "spacy_version TEXT, model_name TEXT, pipeline_signature TEXT, hw_fingerprint TEXT, mode TEXT, "
+        "used_bypass INTEGER, n_workers INTEGER, batch_size INTEGER, doc_count INTEGER, unique_doc_count INTEGER, "
+        "avg_doc_len REAL, duration_sec REAL, throughput_dps REAL, peak_ram_mb REAL)"
+    )
+    conn.execute("INSERT INTO runs (timestamp, engine_version, spacy_version, model_name, pipeline_signature, "
+                 "hw_fingerprint, mode, used_bypass, n_workers, batch_size, doc_count, unique_doc_count, "
+                 "avg_doc_len, duration_sec, throughput_dps, peak_ram_mb) "
+                 "VALUES (0, '1.0.0', 'x', 'm', 'sig', 'fp-test', 'balanced', 0, 2, 8, 10, 10, 10, 1, 10, 1)")
+    conn.commit()
+    conn.close()
+    intel = PerformanceIntelligence(db_path)
+    intel.record_run(_record(workload="extractor", pool_startup_sec=1.5))
+    assert intel.count_runs() == 2
+    assert intel.worker_stats("fp-test", "sig", "balanced", workload="doc") == {2: 100.0}
+    assert set(intel.worker_stats("fp-test", "sig", "balanced", workload="extractor")) == {4}

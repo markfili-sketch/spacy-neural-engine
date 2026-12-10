@@ -15,7 +15,7 @@ if TYPE_CHECKING:  # pragma: no cover
 
 logger = logging.getLogger(__name__)
 
-ENGINE_VERSION = "1.0.0"
+ENGINE_VERSION = "1.1.0"
 _MB = 1024 * 1024
 _GB = 1024 * 1024 * 1024
 

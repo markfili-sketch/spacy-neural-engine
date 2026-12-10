@@ -46,4 +46,4 @@ jobs:
       - name: Run tests (including real-model output checks)
         run: python -m pytest -q -o faulthandler_timeout=120
       - name: Quick benchmark smoke run
-        run: python benchmarks/run_benchmarks.py --scenarios small,medium --small-repeats 3 --extra-workers 0
+        run: python benchmarks/run_benchmarks.py --scenarios small,medium --repeats 1 --small-repeats 3
