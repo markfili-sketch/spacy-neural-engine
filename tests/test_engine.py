@@ -73,12 +73,13 @@ def test_extractor_runs_inside_workers(nlp):
 
 
 def test_profiles_are_recorded_and_reused(nlp, db_path):
-    with NeuralEngine(nlp, db_path=db_path, n_workers=2, bypass_policy="never") as eng:
+    # n_workers=1 fits every mode's core cap, so history is usable on any machine (e.g. 2-core CI runners).
+    with NeuralEngine(nlp, db_path=db_path, n_workers=1, bypass_policy="never") as eng:
         eng.process(make_texts(100))
         eng.process(make_texts(100))  # pure cache hit: not recorded
     with NeuralEngine(nlp, db_path=db_path) as eng2:
         assert eng2.intelligence.count_runs() == 1
-        assert eng2.plan.source == "history" and eng2.plan.n_workers == 2
+        assert eng2.plan.source == "history" and eng2.plan.n_workers == 1
 
 
 def test_disabled_components_and_real_package_source(tmp_path):
