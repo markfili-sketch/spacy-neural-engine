@@ -151,6 +151,7 @@ class Row:
     bypass: str
     identical: str = "ref."
     notes: str = ""
+    spread: str = ""
 
 
 def doc_signature(doc: Any) -> tuple:
@@ -159,6 +160,33 @@ def doc_signature(doc: Any) -> tuple:
         tuple((t.text, t.whitespace_, t.pos_, t.tag_, t.lemma_, t.dep_, t.head.i, str(t.morph),
                t.ent_iob_, t.ent_type_) for t in doc),
         tuple(s.start for s in doc.sents) if doc.has_annotation("SENT_START") else (),
+    )
+
+
+def same_docs(out: List[Any], ref_sigs: List[tuple], ref_tensors: List[Any]) -> bool:
+    """Annotations identical and tensors numerically equal (atol 1e-5) to native spaCy."""
+    import numpy as np
+
+    if [doc_signature(d) for d in out] != ref_sigs:
+        return False
+    return all(a.tensor.shape == b.shape and np.allclose(a.tensor, b, atol=1e-5) for a, b in zip(out, ref_tensors))
+
+
+def aggregate(rows: List[Row]) -> Row:
+    """Median over repetitions; throughput spread as min–max."""
+    import statistics
+
+    if len(rows) == 1:
+        return rows[0]
+    tps = [r.throughput for r in rows]
+    last = rows[-1]
+    return Row(
+        last.scenario, last.runner, last.n_docs,
+        statistics.median(r.seconds for r in rows), statistics.median(tps),
+        statistics.median(r.latency_ms for r in rows), max(r.peak_ram_mb for r in rows),
+        statistics.median(r.cpu_pct for r in rows), last.bypass,
+        "yes" if all(r.identical in ("yes", "ref.") for r in rows) and last.identical != "ref." else last.identical,
+        last.notes, spread=f"{min(tps):,.0f}–{max(tps):,.0f}",
     )
 
 
@@ -247,50 +275,30 @@ def to_markdown(rows: List[Row]) -> str:
         title = ("Scenario: small, bypass overhead (median, RAM/CPU not measured)" if scenario == "small: mediana"
                  else f"Scenario: {scenario} ({sub[0].n_docs} documents)")
         lines.append(f"\n### {title}\n")
-        lines.append("| Runner | Total time (s) | Throughput (doc/s) | Avg latency (ms/doc) | Peak RAM (MB) "
-                     "| CPU % | Bypass | Identical output | Notes |")
-        lines.append("|---|---:|---:|---:|---:|---:|:---:|:---:|---|")
+        lines.append("| Runner | Total time (s) | Throughput (doc/s) | Min–max (doc/s) | Avg latency (ms/doc) "
+                     "| Peak RAM (MB) | CPU % | Bypass | Identical output | Notes |")
+        lines.append("|---|---:|---:|---:|---:|---:|---:|:---:|:---:|---|")
         for r in sub:
-            lines.append(f"| {r.runner} | {r.seconds:.3f} | {r.throughput:,.0f} | {r.latency_ms:.3f} | "
-                         f"{r.peak_ram_mb:,.0f} | {r.cpu_pct:.0f} | {r.bypass} | {r.identical} | {r.notes} |")
+            lines.append(f"| {r.runner} | {r.seconds:.3f} | {r.throughput:,.0f} | {r.spread or '-'} | "
+                         f"{r.latency_ms:.3f} | {r.peak_ram_mb:,.0f} | {r.cpu_pct:.0f} | {r.bypass} | "
+                         f"{r.identical} | {r.notes} |")
     return "\n".join(lines)
 
 
-def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--model", default="it_core_news_sm")
-    parser.add_argument("--mode", default="balanced", choices=["conservative", "balanced", "performance"])
-    parser.add_argument("--n-process", type=int, default=4, help="n_process for the spaCy multiprocessing baseline")
-    parser.add_argument("--scenarios", default="small,medium,large,duplicated")
-    parser.add_argument("--db-path", default=None, help="SQLite history (default: fresh temp file)")
-    parser.add_argument("--extra-workers", type=int, default=4,
-                        help="Also run NeuralEngine with this explicit n_workers (0 = skip)")
-    parser.add_argument("--small-repeats", type=int, default=15,
-                        help="Repetitions for the median small-batch (bypass overhead) table (0 = skip)")
-    parser.add_argument("--output", default=None, help="Also write the Markdown report here")
-    args = parser.parse_args(argv)
-    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
-
+def run_model(model: str, args: argparse.Namespace) -> str:
+    """Runs every scenario for one model and returns its Markdown section."""
     t0 = time.perf_counter()
-    nlp = load_model(args.model)
+    nlp = load_model(model)
     model_load = time.perf_counter() - t0
-    hw = psutil.cpu_count(logical=False), psutil.cpu_count(), psutil.virtual_memory().total / 1024**3
-    header = (f"# spaCy Neural Engine v1.0 – benchmark\n\n"
-              f"- Model: `{nlp.meta.get('lang')}_{nlp.meta.get('name')}` {nlp.meta.get('version')} "
-              f"(pipeline: {', '.join(nlp.pipe_names) or 'empty'})\n"
-              f"- spaCy {spacy.__version__}, Python {sys.version.split()[0]}\n"
-              f"- Hardware: {hw[0]} physical / {hw[1]} logical cores, {hw[2]:.1f} GB RAM\n"
-              f"- NeuralEngine mode=`{args.mode}`; baseline multiprocessing n_process={args.n_process}\n"
-              f"- Reproducible synthetic datasets (fixed seeds); one measurement per row, no averaging over repetitions\n"
-              f"- CPU % = average system-wide utilization (100% = all cores) during the measurement\n"
-              f"- Identical output = same tokens, POS, tags, lemmas, dependencies, morphology, entities and sentences "
-              f"(or same extractor result) as native spaCy\n")
-    print(header, flush=True)
+    name = f"{nlp.meta.get('lang')}_{nlp.meta.get('name')}"
+    section = (f"\n## Model `{name}` {nlp.meta.get('version')}\n\n"
+               f"Pipeline: {', '.join(nlp.pipe_names) or 'empty'}\n")
+    print(section, flush=True)
 
     tmpdir = tempfile.TemporaryDirectory(prefix="ne_bench_")
     db_path = args.db_path or str(Path(tmpdir.name) / "profiles.db")
     rows: List[Row] = [Row("init", "spacy.load of the model (shared by all)", 0, model_load, 0, 0, 0, 0, "-",
-                           notes=args.model)]
+                           notes=name)]
     probe = ["Ciao a tutti."] * (args.n_process * 2)
     t0 = time.perf_counter()
     list(nlp.pipe(probe, n_process=args.n_process))
@@ -304,56 +312,107 @@ def main(argv: Optional[List[str]] = None) -> int:
     }
     if args.extra_workers:
         engines[f"NeuralEngine (Doc, n_workers={args.extra_workers})"] = NeuralEngine(
-            nlp, mode=args.mode, db_path=db_path, n_workers=args.extra_workers)
+            nlp, mode=args.mode, db_path=db_path, n_workers=args.extra_workers, autotune=False)
     for label, eng in engines.items():
         rows.append(Row("init", f"{label}: constructor", 0, eng.init_overhead_sec, 0, 0, 0, 0, "-",
                         notes="hardware profiling, SQLite, planning, model source"))
     try:
         for seed, scenario in enumerate(s.strip() for s in args.scenarios.split(",")):
-            texts = SCENARIOS[scenario](seed + 1)
             if scenario != "small" and not any(e.is_pool_warm for e in engines.values()):
                 for label, eng in engines.items():
                     startup = eng.warmup()
                     rows.append(Row("init", f"{label}: persistent pool start-up (one-off)", 0, startup,
                                     0, 0, 0, 0, "-", notes=f"{eng.pool.n_workers} worker spawn + spacy.load"))
-                print(to_markdown([r for r in rows if r.scenario == "init"]), flush=True)
             if scenario == "small" and args.small_repeats > 0:
                 rows.extend(bypass_overhead_rows(nlp, engines, args.small_repeats))
-            print(f"-> {scenario}: {len(texts)} documents, {len(set(texts))} unique", flush=True)
-            pools = {label: set(e.pool.worker_pids()) for label, e in engines.items()}
-            all_pool_pids = set().union(*pools.values())
+            per_runner: Dict[str, List[Row]] = {}
+            for rep in range(args.repeats):
+                texts = SCENARIOS[scenario](seed + 1 + 100 * rep)
+                print(f"-> {name} / {scenario} / repeat {rep + 1}/{args.repeats}: {len(texts)} documents, "
+                      f"{len(set(texts))} unique", flush=True)
+                pools = {label: set(e.pool.worker_pids()) for label, e in engines.items()}
+                all_pool_pids = set().union(*pools.values())
 
-            row, out = measure(scenario, "native spaCy", texts, lambda: list(nlp.pipe(texts)), all_pool_pids)
-            ref_docs = [doc_signature(d) for d in out]
-            ref_ext = [extract_entities_lemmas(d) for d in out]
-            del out
-            rows.append(row)
-
-            row, out = measure(scenario, f"spaCy n_process={args.n_process}", texts,
-                               lambda: list(nlp.pipe(texts, n_process=args.n_process)), all_pool_pids)
-            row.identical = "yes" if [doc_signature(d) for d in out] == ref_docs else "NO"
-            del out
-            rows.append(row)
-
-            runs = list(engines.items())
-            if scenario == "duplicated":
-                runs.append(("NeuralEngine (Doc), 2nd pass same input", engines["NeuralEngine (Doc)"]))
-            for label, eng in runs:
-                warm = eng.is_pool_warm
-                own = next(k for k, v in engines.items() if v is eng)
-                row, out = measure(scenario, label, texts, lambda: eng.process(texts), all_pool_pids - pools[own])
-                row.bypass, row.notes = engine_notes(eng, warm)
-                got = out if eng.extractor is not None else [doc_signature(d) for d in out]
-                row.identical = "yes" if got == (ref_ext if eng.extractor is not None else ref_docs) else "NO"
+                row, out = measure(scenario, "native spaCy", texts, lambda: list(nlp.pipe(texts)), all_pool_pids)
+                ref_sigs = [doc_signature(d) for d in out]
+                ref_tensors = [d.tensor for d in out]
+                ref_ext = [extract_entities_lemmas(d) for d in out]
                 del out
-                rows.append(row)
+                per_runner.setdefault(row.runner, []).append(row)
+
+                row, out = measure(scenario, f"spaCy n_process={args.n_process}", texts,
+                                   lambda: list(nlp.pipe(texts, n_process=args.n_process)), all_pool_pids)
+                row.identical = "yes" if same_docs(out, ref_sigs, ref_tensors) else "NO"
+                del out
+                per_runner.setdefault(row.runner, []).append(row)
+
+                runs = list(engines.items())
+                if scenario == "duplicated":
+                    runs.append(("NeuralEngine (Doc), 2nd pass same input", engines["NeuralEngine (Doc)"]))
+                for label, eng in runs:
+                    warm = eng.is_pool_warm
+                    own = next(k for k, v in engines.items() if v is eng)
+                    row, out = measure(scenario, label, texts, lambda: eng.process(texts),
+                                       all_pool_pids - pools[own])
+                    row.bypass, row.notes = engine_notes(eng, warm)
+                    if eng.extractor is not None:
+                        ok = out == ref_ext
+                    else:
+                        ok = same_docs(out, ref_sigs, ref_tensors)
+                    row.identical = "yes" if ok else "NO"
+                    del out
+                    per_runner.setdefault(label, []).append(row)
+                del ref_sigs, ref_tensors, ref_ext
+            rows.extend(aggregate(rs) for rs in per_runner.values())
             print(to_markdown([r for r in rows if r.scenario == scenario]), flush=True)
     finally:
         for eng in engines.values():
             eng.close()
         tmpdir.cleanup()
+    return section + to_markdown(rows) + "\n"
 
-    report = header + to_markdown(rows) + "\n"
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--models", default="it_core_news_sm",
+                        help="Comma-separated models; missing ones are skipped (blank pipeline if none)")
+    parser.add_argument("--mode", default="balanced", choices=["conservative", "balanced", "performance"])
+    parser.add_argument("--n-process", type=int, default=4, help="n_process for the spaCy multiprocessing baseline")
+    parser.add_argument("--scenarios", default="small,medium,large,duplicated")
+    parser.add_argument("--repeats", type=int, default=3,
+                        help="Repetitions per scenario, each on a different dataset of the same shape")
+    parser.add_argument("--db-path", default=None, help="SQLite history (default: fresh temp file per model)")
+    parser.add_argument("--extra-workers", type=int, default=0,
+                        help="Also run NeuralEngine with this explicit n_workers (0 = skip)")
+    parser.add_argument("--small-repeats", type=int, default=15,
+                        help="Repetitions for the median small-batch (bypass overhead) table (0 = skip)")
+    parser.add_argument("--output", default=None, help="Also write the Markdown report here")
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+
+    import neural_engine
+
+    hw = psutil.cpu_count(logical=False), psutil.cpu_count(), psutil.virtual_memory().total / 1024**3
+    header = (f"# spaCy Neural Engine v{neural_engine.__version__} – benchmark\n\n"
+              f"- spaCy {spacy.__version__}, Python {sys.version.split()[0]}\n"
+              f"- Hardware: {hw[0]} physical / {hw[1]} logical cores, {hw[2]:.1f} GB RAM\n"
+              f"- NeuralEngine mode=`{args.mode}` (autotune on); baseline multiprocessing n_process={args.n_process}\n"
+              f"- Each scenario runs {args.repeats} times on different reproducible synthetic datasets of the same "
+              f"shape (fixed seeds); tables show the median and the min–max throughput\n"
+              f"- The engines keep their pool and SQLite history across repetitions and scenarios, as in real use: "
+              f"autotune explores worker counts in the first large runs\n"
+              f"- CPU % = average system-wide utilization (100% = all cores) during the measurement\n"
+              f"- Identical output = same tokens, POS, tags, lemmas, dependencies, morphology, entities, sentences "
+              f"and `doc.tensor` (atol 1e-5), or the same extractor result, as native spaCy\n")
+    print(header, flush=True)
+    sections = []
+    models = [m.strip() for m in args.models.split(",") if m.strip()]
+    for model in models:
+        if model != models[0] and not spacy.util.is_package(model):
+            logging.warning("Skipping %s: not installed", model)
+            continue
+        sections.append(run_model(model, args))
+    report = header + "".join(sections)
     if args.output:
         Path(args.output).write_text(report, encoding="utf-8")
         print(f"\nReport written to {args.output}")

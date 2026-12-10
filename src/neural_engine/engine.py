@@ -28,6 +28,9 @@ from .worker_pool import PersistentWorkerPool, WorkerError
 
 logger = logging.getLogger(__name__)
 
+#: Only workloads at least this large are used to explore/compare worker counts.
+AUTOTUNE_MIN_DOCS = 200
+
 
 class ExtractorNotPicklableWarning(UserWarning):
     """The extractor cannot be sent to workers; the engine runs it in-process."""
@@ -52,6 +55,7 @@ class RunMetrics:
         avg_latency_ms: ``duration_sec / doc_count`` in milliseconds.
         peak_ram_mb: Peak RSS of main process + workers sampled during the call.
         fallback_reason: Set when the pool failed and documents were re-run natively.
+        pool_startup_sec: Worker start-up time paid inside this call (cold or resized pool).
     """
 
     doc_count: int = 0
@@ -68,6 +72,7 @@ class RunMetrics:
     avg_latency_ms: float = 0.0
     peak_ram_mb: float = 0.0
     fallback_reason: str = ""
+    pool_startup_sec: float = 0.0
 
 
 def _shutdown(pool: PersistentWorkerPool, adapter: SpacyAdapter) -> None:
@@ -97,6 +102,11 @@ class NeuralEngine:
         n_workers: Optional explicit pool size (still capped by the RAM budget).
         cache_max_mb: Optional explicit cache size in MB (default: mode budget share).
         bypass_policy: ``"auto"`` (default), ``"always"`` (native only) or ``"never"`` (pool only).
+        transfer_tensors: Send ``doc.tensor`` back from the workers (default ``True``) so
+            ``Doc`` objects are identical to native spaCy. ``False`` saves IPC bandwidth
+            when only annotations are needed.
+        autotune: Let the scheduler try neighbouring worker counts on large workloads
+            and keep the fastest one, using the SQLite history (needs ``auto_profile``).
     """
 
     def __init__(
@@ -111,6 +121,8 @@ class NeuralEngine:
         n_workers: Optional[int] = None,
         cache_max_mb: Optional[float] = None,
         bypass_policy: str = "auto",
+        transfer_tensors: bool = True,
+        autotune: bool = True,
     ) -> None:
         if mode not in VALID_MODES:
             raise ValueError(f"mode must be one of {VALID_MODES}, got {mode!r}")
@@ -139,7 +151,9 @@ class NeuralEngine:
         self._extractor_picklable, self.extractor_id = self._inspect_extractor(extractor)
 
         self.bypass = BypassManager(bypass_policy, self.intelligence, self.hardware.hw_fingerprint, self.pipeline_signature)
-        self.scheduler = IntelligentScheduler(self.hardware, mode, self.intelligence, self.pipeline_signature)
+        self.scheduler = IntelligentScheduler(
+            self.hardware, mode, self.intelligence, self.pipeline_signature, autotune=autotune
+        )
         worker_mem = self.adapter.estimate_worker_memory_mb()
         self.plan: ExecutionPlan = self.scheduler.plan_pool(worker_mem, n_workers_override=n_workers)
 
@@ -151,6 +165,7 @@ class NeuralEngine:
             self.adapter.resolve_model_source(),
             self.plan.n_workers,
             extractor if self._extractor_picklable else None,
+            include_tensors=transfer_tensors,
         )
         self._finalizer = weakref.finalize(self, _shutdown, self.pool, self.adapter)
         #: Seconds spent in the constructor (profiling, planning, model-source resolution).
@@ -190,7 +205,7 @@ class NeuralEngine:
         self._check_open()
         t0 = time.perf_counter()
         if self._extractor_picklable and self.pool_enabled:
-            self.pool.start()
+            self.pool.ensure_ready()
             list(self.pool.map_chunks([["warmup"]] * self.pool.n_workers))
         return time.perf_counter() - t0
 
@@ -252,6 +267,14 @@ class NeuralEngine:
                 outputs = self.adapter.run_native([prepared.unique_texts[i] for i in ordered], self.extractor)
                 fresh.update(zip(ordered, outputs))
             else:
+                if len(missing) >= AUTOTUNE_MIN_DOCS:
+                    target, why = self.scheduler.choose_workers(
+                        self.plan.candidates, self.pool.n_workers, self._workload
+                    )
+                    if target != self.pool.n_workers:
+                        self.pool.resize(target)
+                    if why != "fixed":
+                        metrics.bypass_reason += f"; {why}"
                 avg_missing = missing_chars / len(missing)
                 batch = self.scheduler.plan_batch(
                     len(missing),
@@ -267,9 +290,10 @@ class NeuralEngine:
                 text_chunks = [[prepared.unique_texts[i] for i in c] for c in chunks]
                 done = 0
                 try:
+                    metrics.pool_startup_sec = self.pool.ensure_ready()
                     for idx_chunk, result in zip(chunks, self.pool.map_chunks(text_chunks)):
                         if result.kind == "docbin":
-                            values: List[Any] = self.adapter.docs_from_docbin(result.payload)
+                            values: List[Any] = self.adapter.docs_from_docbin(result.payload, result.tensors)
                         else:
                             values = result.payload
                         if len(values) != len(idx_chunk):
@@ -319,6 +343,10 @@ class NeuralEngine:
         return results
 
     # -------------------------------------------------------------- helpers
+    @property
+    def _workload(self) -> str:
+        return "doc" if self.extractor is None else "extractor"
+
     def _check_open(self) -> None:
         if self._closed:
             raise RuntimeError("NeuralEngine is closed")
@@ -333,7 +361,9 @@ class NeuralEngine:
 
     def _record(self, metrics: RunMetrics) -> None:
         if self.intelligence is None or metrics.processed_count == 0 or metrics.fallback_reason:
-            return  # pure cache hits say nothing about pool vs native speed
+            return
+        # Pool start-up is a one-off cost: excluding it keeps worker counts comparable.
+        work_sec = metrics.duration_sec - metrics.pool_startup_sec  # pure cache hits say nothing about pool vs native speed
         self.intelligence.record_run(
             RunRecord(
                 engine_version=ENGINE_VERSION,
@@ -349,8 +379,10 @@ class NeuralEngine:
                 unique_doc_count=metrics.processed_count,
                 avg_doc_len=metrics.avg_doc_len,
                 duration_sec=metrics.duration_sec,
-                throughput_dps=metrics.processed_count / metrics.duration_sec if metrics.duration_sec > 0 else 0.0,
+                throughput_dps=metrics.processed_count / work_sec if work_sec > 0 else 0.0,
                 peak_ram_mb=metrics.peak_ram_mb,
+                workload=self._workload,
+                pool_startup_sec=metrics.pool_startup_sec,
             )
         )
 

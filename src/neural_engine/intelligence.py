@@ -32,11 +32,18 @@ CREATE TABLE IF NOT EXISTS runs (
     avg_doc_len REAL NOT NULL,
     duration_sec REAL NOT NULL,
     throughput_dps REAL NOT NULL,
-    peak_ram_mb REAL NOT NULL
+    peak_ram_mb REAL NOT NULL,
+    workload TEXT NOT NULL DEFAULT 'doc',
+    pool_startup_sec REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_runs_lookup
     ON runs (hw_fingerprint, pipeline_signature, mode);
 """
+
+_V11_COLUMNS = {
+    "workload": "TEXT NOT NULL DEFAULT 'doc'",
+    "pool_startup_sec": "REAL NOT NULL DEFAULT 0",
+}
 
 #: Minimum and maximum ratio for a historical batch to count as "similar".
 SIMILARITY_RATIO = 2.0
@@ -44,7 +51,12 @@ SIMILARITY_RATIO = 2.0
 
 @dataclass
 class RunRecord:
-    """One row of the ``runs`` table (``id`` excluded)."""
+    """One row of the ``runs`` table (``id`` excluded).
+
+    ``workload`` is ``"doc"`` or ``"extractor"`` (they have different IPC costs).
+    ``pool_startup_sec`` is the worker start-up time paid inside the call; it is
+    already excluded from ``throughput_dps`` so configurations compare fairly.
+    """
 
     engine_version: str
     spacy_version: str
@@ -61,6 +73,8 @@ class RunRecord:
     duration_sec: float
     throughput_dps: float
     peak_ram_mb: float
+    workload: str = "doc"
+    pool_startup_sec: float = 0.0
     timestamp: float = field(default_factory=time.time)
 
 
@@ -81,6 +95,11 @@ class PerformanceIntelligence:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as conn, conn:
             conn.executescript(_SCHEMA)
+            # v1.0 databases: add the columns introduced in v1.1
+            existing = {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
+            for column, ddl in _V11_COLUMNS.items():
+                if column not in existing:
+                    conn.execute(f"ALTER TABLE runs ADD COLUMN {column} {ddl}")
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(str(self.db_path), timeout=5.0)
@@ -138,6 +157,38 @@ class PerformanceIntelligence:
             logger.warning("History lookup failed: %s", exc)
             return None
         return (int(row[0]), int(row[1])) if row else None
+
+    def worker_stats(
+        self, hw_fingerprint: str, pipeline_signature: str, mode: str, workload: Optional[str] = None
+    ) -> dict[int, float]:
+        """Mean characters per second of pool runs, by worker count.
+
+        Args:
+            hw_fingerprint: Hardware fingerprint.
+            pipeline_signature: Pipeline signature.
+            mode: Engine mode.
+            workload: ``"doc"`` / ``"extractor"`` filter (``None`` = all).
+
+        Returns:
+            ``{n_workers: chars_per_sec}`` for pool runs with a positive throughput.
+        """
+        query = (
+            "SELECT n_workers, AVG(throughput_dps * avg_doc_len) FROM runs "
+            "WHERE hw_fingerprint=? AND pipeline_signature=? AND mode=? AND used_bypass=0 "
+            "AND n_workers>0 AND throughput_dps>0 "
+        )
+        params: list = [hw_fingerprint, pipeline_signature, mode]
+        if workload is not None:
+            query += "AND workload=? "
+            params.append(workload)
+        query += "GROUP BY n_workers"
+        try:
+            with closing(self._connect()) as conn:
+                rows = conn.execute(query, params).fetchall()
+        except sqlite3.Error as exc:
+            logger.warning("Worker stats lookup failed: %s", exc)
+            return {}
+        return {int(n): float(cps) for n, cps in rows}
 
     def should_bypass(
         self,

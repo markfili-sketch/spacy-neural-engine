@@ -24,7 +24,7 @@ def _alive(pids):
 
 
 def test_version_and_exports():
-    assert neural_engine.__version__ == "1.0.0"
+    assert neural_engine.__version__ == "1.1.0"
     assert neural_engine.NeuralEngine is NeuralEngine
 
 
@@ -106,6 +106,25 @@ def test_real_model_outputs_identical_to_native():
     assert [sig(d) for d in pooled] == [sig(d) for d in nlp.pipe(texts)]
 
 
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_tensors_are_transferred_so_docs_match_native_exactly():
+    pytest.importorskip("it_core_news_sm")
+    np = pytest.importorskip("numpy")
+    nlp = spacy.load("it_core_news_sm")
+    texts = [f"Il documento {i} parla di Roma, Milano e della FIAT." for i in range(40)] + ["Testo breve."]
+    native = list(nlp.pipe(texts))
+    with NeuralEngine(nlp, auto_profile=False, n_workers=2, bypass_policy="never") as eng:
+        pooled = eng.process(texts)
+        again = eng.process(texts)  # from the Smart Cache
+    for got in (pooled, again):
+        for a, b in zip(got, native):
+            assert a.tensor.shape == b.tensor.shape and np.allclose(a.tensor, b.tensor, atol=1e-5)
+        assert got[0].similarity(got[1]) == pytest.approx(native[0].similarity(native[1]), abs=1e-5)
+    with NeuralEngine(nlp, auto_profile=False, n_workers=1, bypass_policy="never", transfer_tensors=False) as eng:
+        light = eng.process(texts[:5])
+    assert light[0].tensor.size == 0 and [t.lemma_ for t in light[0]] == [t.lemma_ for t in native[0]]
+
+
 @pytest.mark.parametrize("mode", ["conservative", "balanced", "performance"])
 def test_every_mode_is_correct_and_within_budget(nlp, mode):
     texts = make_texts(70)
@@ -133,3 +152,19 @@ def test_generator_input_and_empty_input(nlp):
         assert eng.process([]) == []
         out = eng.process(t for t in ["a b", "c"])
         assert [d.text for d in out] == ["a b", "c"]
+
+
+def test_engine_autotune_resizes_pool_and_records_fair_runs(nlp, db_path):
+    with NeuralEngine(nlp, db_path=db_path, n_workers=1, bypass_policy="never", smart_cache=False) as eng:
+        eng.plan.candidates = [1, 2]  # as the scheduler would propose on a 2+ core machine
+        eng.process(make_texts(250))
+        assert eng.last_metrics.n_workers == 1 and "exploring n_workers=1" in eng.last_metrics.bypass_reason
+        assert eng.last_metrics.pool_startup_sec > 0  # cold pool: start-up measured separately
+        eng.process(make_texts(250, start=1000))
+        m = eng.last_metrics
+        assert m.n_workers == 2 and "exploring n_workers=2" in m.bypass_reason and m.pool_startup_sec > 0
+        assert len(eng.pool.worker_pids()) == 2
+        eng.process(make_texts(250, start=2000))
+        assert "fastest" in eng.last_metrics.bypass_reason
+        stats = eng.intelligence.worker_stats(eng.hardware.hw_fingerprint, eng.pipeline_signature, "balanced", "doc")
+        assert set(stats) == {1, 2}

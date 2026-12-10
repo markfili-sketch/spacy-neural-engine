@@ -145,16 +145,27 @@ class SpacyAdapter:
             return list(docs)
         return [extractor(doc) for doc in docs]
 
-    def docs_from_docbin(self, payload: bytes) -> List[Doc]:
+    def docs_from_docbin(self, payload: bytes, tensors: Optional[List[Any]] = None) -> List[Doc]:
         """Rebuilds ``Doc`` objects from DocBin bytes using ``nlp.vocab``.
+
+        ``DocBin`` does not serialize ``doc.tensor``; when the worker sent the
+        tensors separately they are restored here, so the result matches native
+        spaCy exactly (``similarity()``, ``.vector`` of models without static vectors).
 
         Args:
             payload: Bytes produced by ``DocBin.to_bytes()``.
+            tensors: Optional ``doc.tensor`` arrays, one per document.
 
         Returns:
             The deserialized documents.
         """
-        return list(DocBin().from_bytes(payload).get_docs(self.nlp.vocab))
+        docs = list(DocBin().from_bytes(payload).get_docs(self.nlp.vocab))
+        if tensors is not None:
+            if len(tensors) != len(docs):
+                raise ValueError("tensor count does not match document count")
+            for doc, tensor in zip(docs, tensors):
+                doc.tensor = tensor
+        return docs
 
     # ------------------------------------------------------------ cache codec
     @staticmethod
@@ -176,13 +187,16 @@ class SpacyAdapter:
                 size += int(doc.tensor.nbytes)
             return CacheEntry("doc", doc.copy(), size)
         payload = DocBin(docs=[doc], store_user_data=True).to_bytes()
-        return CacheEntry("docbin", payload, len(payload) + 33)
+        tensor = doc.tensor if getattr(doc.tensor, "size", 0) else None
+        size = len(payload) + 33 + (int(tensor.nbytes) if tensor is not None else 0)
+        return CacheEntry("docbin", (payload, tensor), size)
 
     def decode_doc(self, entry: CacheEntry) -> Doc:
         """Restores an independent ``Doc`` from a cache entry."""
         if entry.kind == "doc":
             return entry.payload.copy()
-        return self.docs_from_docbin(entry.payload)[0]
+        payload, tensor = entry.payload
+        return self.docs_from_docbin(payload, None if tensor is None else [tensor.copy()])[0]
 
     @staticmethod
     def encode_value(value: Any) -> CacheEntry:

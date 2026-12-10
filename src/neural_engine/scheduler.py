@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import logging
 import math
-from dataclasses import dataclass
-from typing import Dict, Optional
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional
 
 from .intelligence import PerformanceIntelligence
 from .profiler import HardwareProfile
@@ -57,7 +57,9 @@ class ExecutionPlan:
         cache_budget_mb: RAM reserved to the Smart Cache.
         worker_mem_mb: Estimated RAM per worker.
         preferred_batch_size: Historically best batch size, if any.
-        source: ``"heuristic"`` or ``"history"``.
+        source: ``"heuristic"``, ``"history"`` or ``"autotune"``.
+        candidates: Worker counts the autotuner may try (always includes ``n_workers``).
+        ram_cap: Maximum workers that fit in the RAM budget.
     """
 
     mode: str
@@ -67,6 +69,8 @@ class ExecutionPlan:
     worker_mem_mb: float
     preferred_batch_size: Optional[int] = None
     source: str = "heuristic"
+    candidates: List[int] = field(default_factory=list)
+    ram_cap: int = 1
 
 
 class IntelligentScheduler:
@@ -77,6 +81,9 @@ class IntelligentScheduler:
         mode: ``"conservative"``, ``"balanced"`` or ``"performance"``.
         intelligence: Optional history store (``None`` when ``auto_profile=False``).
         pipeline_signature: Signature of the pipeline being scheduled.
+        autotune: Allow trying a worker count above the mode's core share (up to the
+            physical cores and the RAM budget) and keep whichever measures faster.
+            ``conservative`` never exceeds its budget.
     """
 
     def __init__(
@@ -85,6 +92,7 @@ class IntelligentScheduler:
         mode: str,
         intelligence: Optional[PerformanceIntelligence],
         pipeline_signature: str,
+        autotune: bool = False,
     ) -> None:
         if mode not in MODE_BUDGETS:
             raise ValueError(f"mode must be one of {VALID_MODES}, got {mode!r}")
@@ -93,6 +101,7 @@ class IntelligentScheduler:
         self.budget = MODE_BUDGETS[mode]
         self.intelligence = intelligence
         self.pipeline_signature = pipeline_signature
+        self.autotune = autotune and intelligence is not None
 
     # ------------------------------------------------------------------ level 1
     def max_workers_by_cores(self) -> int:
@@ -127,8 +136,10 @@ class IntelligentScheduler:
             cache_budget_mb=cache_budget,
             worker_mem_mb=worker_mem_mb,
         )
+        plan.ram_cap = ram_cap
+        plan.candidates = self.worker_candidates(n_workers, ram_cap) if n_workers_override is None else [n_workers]
         if self.intelligence is not None:
-            cap = n_workers if n_workers_override is not None else min(core_cap, ram_cap)
+            cap = n_workers if n_workers_override is not None else max(plan.candidates)
             best = self.intelligence.get_best_config(
                 self.hardware.hw_fingerprint, self.pipeline_signature, self.mode, max_workers=cap
             )
@@ -139,6 +150,50 @@ class IntelligentScheduler:
                 plan.source = "history"
         logger.info("Level-1 plan: %s", plan)
         return plan
+
+    def worker_candidates(self, base: int, ram_cap: int) -> List[int]:
+        """Worker counts the autotuner may compare.
+
+        Args:
+            base: Worker count from the mode budget.
+            ram_cap: Maximum workers that fit in RAM.
+
+        Returns:
+            Sorted candidate list; just ``[base]`` without autotuning or in
+            ``conservative`` mode.
+        """
+        if not self.autotune or self.mode == "conservative":
+            return [base]
+        upper = max(1, min(self.hardware.physical_cores, ram_cap))
+        return sorted({base, max(base, upper)})
+
+    def choose_workers(self, candidates: List[int], current: int, workload: Optional[str] = None) -> tuple[int, str]:
+        """Picks the worker count for a large workload (explore, then exploit).
+
+        A candidate with no recorded pool run is tried first; once every
+        candidate has history, the one with the best mean *characters per second*
+        wins (characters, not documents, so runs with different text lengths
+        compare fairly).
+
+        Args:
+            candidates: From :meth:`worker_candidates`.
+            current: Current pool size.
+            workload: ``"doc"`` / ``"extractor"``: only comparable runs are used.
+
+        Returns:
+            ``(n_workers, reason)``.
+        """
+        if self.intelligence is None or len(candidates) < 2:
+            return current, "fixed"
+        stats = self.intelligence.worker_stats(
+            self.hardware.hw_fingerprint, self.pipeline_signature, self.mode, workload
+        )
+        untried = [c for c in candidates if c not in stats]
+        if untried:
+            choice = current if current in untried else untried[0]
+            return choice, f"autotune: exploring n_workers={choice}"
+        best = max(candidates, key=lambda c: stats[c])
+        return best, f"autotune: n_workers={best} is fastest ({stats[best]:,.0f} chars/s)"
 
     # ------------------------------------------------------------------ level 2
     def plan_batch(
