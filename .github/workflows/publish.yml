@@ -41,3 +41,6 @@ jobs:
           name: dist
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          # A version already on PyPI (e.g. published manually) is not an error.
+          skip-existing: true
