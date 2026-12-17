@@ -5,9 +5,9 @@ from __future__ import annotations
 import logging
 import shutil
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Iterable, List, Optional, Sequence, Tuple
 
 import spacy
 from spacy.language import Language
@@ -52,6 +52,50 @@ class SpacyAdapter:
             raise TypeError(f"nlp must be a spacy.Language, got {type(nlp).__name__}")
         self.nlp = nlp
         self._source: Optional[ModelSource] = None
+        #: Active components excluded by the projection (empty = full pipeline).
+        self.projection_disabled: Tuple[str, ...] = ()
+
+    # ------------------------------------------------------------- projection
+    def set_projection(self, projection: Optional[Sequence[str]]) -> Tuple[str, ...]:
+        """Restricts execution to the given components (and what they depend on).
+
+        Every component listed must be an active pipe. Shared embedding layers
+        (``tok2vec`` / ``transformer``) that a listed component listens to are
+        kept automatically; other dependencies (e.g. ``attribute_ruler`` needing
+        ``tagger``) must be listed explicitly.
+
+        Args:
+            projection: Component names to run, or ``None`` for the full pipeline.
+
+        Returns:
+            The components that will run, in pipeline order.
+
+        Raises:
+            ValueError: If a name is not an active component or the list is empty.
+        """
+        active = list(self.nlp.pipe_names)
+        if projection is None:
+            self.projection_disabled = ()
+            return tuple(active)
+        wanted = list(dict.fromkeys(projection))
+        if not wanted:
+            raise ValueError("projection must name at least one component")
+        unknown = [name for name in wanted if name not in active]
+        if unknown:
+            raise ValueError(f"projection names unknown or disabled components {unknown}; active pipes: {active}")
+        keep = set(wanted)
+        for name in active:
+            listeners = getattr(self.nlp.get_pipe(name), "listening_components", None) or []
+            if keep & set(listeners):
+                keep.add(name)
+        enabled = tuple(name for name in active if name in keep)
+        self.projection_disabled = tuple(name for name in active if name not in keep)
+        return enabled
+
+    @property
+    def active_components(self) -> Tuple[str, ...]:
+        """Components that run, after the projection."""
+        return tuple(n for n in self.nlp.pipe_names if n not in self.projection_disabled)
 
     # ------------------------------------------------------------ model source
     @property
@@ -140,10 +184,21 @@ class SpacyAdapter:
             ``Doc`` objects, or extractor results, in input order.
         """
         kwargs = {"batch_size": batch_size} if batch_size else {}
-        docs: Iterable[Doc] = self.nlp.pipe(texts, **kwargs)
+        if self.projection_disabled:
+            with self.nlp.select_pipes(disable=list(self.projection_disabled)):
+                docs: List[Doc] = list(self.nlp.pipe(texts, **kwargs))
+        else:
+            docs = list(self.nlp.pipe(texts, **kwargs))
         if extractor is None:
-            return list(docs)
+            return docs
         return [extractor(doc) for doc in docs]
+
+    def worker_source(self) -> ModelSource:
+        """Model source for workers, with the projection's components disabled."""
+        source = self.resolve_model_source()
+        if not self.projection_disabled:
+            return source
+        return replace(source, disable=tuple(dict.fromkeys((*source.disable, *self.projection_disabled))))
 
     def docs_from_docbin(self, payload: bytes, tensors: Optional[List[Any]] = None) -> List[Doc]:
         """Rebuilds ``Doc`` objects from DocBin bytes using ``nlp.vocab``.
