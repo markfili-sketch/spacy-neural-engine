@@ -116,14 +116,14 @@ real metrics, and later runs use them to size the pool and decide the bypass.
 ## Tests
 
 ```bash
-pytest     # 70 tests, ~35 s
+pytest     # 83 tests, ~40 s
 ```
 
 They cover every module: profiler and fingerprint, SQLite schema and queries, all mode budgets,
 batching, LRU and memory limits (also during `process()`), RAM pressure, dedup and ordering,
 independence of duplicated `Doc`s and of the cache, bypass decisions (heuristic, history,
 policies), worker crashes (during a task, while idle, at initialization), extractor errors, no
-zombie processes, autotuning and hill climbing, measured worker memory, v1.0 database migration, and outputs identical to native spaCy
+zombie processes, autotuning and hill climbing, measured worker memory, projection, health states, sampled verification, the single-worker bypass, background start-up, v1.0 database migration, and outputs identical to native spaCy
 (all `it_core_news_sm` annotations and `doc.tensor`/`similarity()` when the model is installed). CI (`.github/workflows/tests.yml`) runs the suite on Python 3.10–3.13 (Linux) and
 3.12 (macOS, Windows), plus a job with the real model and a reduced benchmark.
 
@@ -140,18 +140,29 @@ Each scenario runs several times on different datasets of the same shape; the re
 median and min–max throughput, mean latency per document, peak RAM (process + children), system
 CPU %, initialization overhead, and checks that every output is identical to native spaCy.
 
-Median throughput (doc/s) over 3 repetitions, 4 physical cores, `balanced` mode with autotune
-(it settled on 4 workers on this machine). Every engine output is verified identical to native
-spaCy, `doc.tensor` included:
+Median throughput (doc/s) over 3 repetitions, v2.0.0, 4 physical cores, `balanced` mode with
+autotune (it settled on 4 workers). Every engine output is verified identical to native spaCy,
+`doc.tensor` included. "Projection" is the extractor engine with `projection=["ner", "lemmatizer"]`
+(the extractor reads entities and lemmas; `tok2vec` is kept automatically):
 
-| Model | Scenario | Native | `n_process=4` | Engine (Doc) | Engine (extractor) |
-|---|---|---:|---:|---:|---:|
-| `it_core_news_sm` | 5,000 docs | 256 | 741 | 790 | 862 |
-| `it_core_news_sm` | 3,000 docs, 50% duplicates | 288 | 754 | 1,664 | 1,992 |
-| `it_core_news_md` | 5,000 docs | 240 | 685 | 727 | 804 |
-| `it_core_news_md` | 3,000 docs, 50% duplicates | 229 | 660 | 1,470 | 1,656 |
-| `it_core_news_lg` | 5,000 docs | 258 | 708 | 744 | 839 |
-| `it_core_news_lg` | 3,000 docs, 50% duplicates | 243 | 665 | 1,378 | 1,713 |
+| Model | Scenario | Native | `n_process=4` | Engine (Doc) | Engine (extractor) | Engine (extractor + projection) |
+|---|---|---:|---:|---:|---:|---:|
+| `it_core_news_sm` | 5,000 docs | 196 | 481 | 426 | 554 | 656 |
+| `it_core_news_sm` | 3,000 docs, 50% duplicates | 206 | 539 | 1,073 | 1,269 | 1,559 |
+| `it_core_news_md` | 5,000 docs | 188 | 500 | 370 | 412 | 518 |
+| `it_core_news_md` | 3,000 docs, 50% duplicates | 194 | 494 | 572 | 1,309 | 1,622 |
+| `it_core_news_lg` | 5,000 docs | 190 | 542 | 532 | 556 | not run¹ |
+| `it_core_news_lg` | 3,000 docs, 50% duplicates | 201 | 595 | 1,126 | 1,379 | not run¹ |
+
+What holds in every run: **duplicates** (about 2× `n_process=4`, the work is done once),
+**projection** (+18–26% over the same extractor engine without it, in every `sm`/`md` scenario)
+and the **cache** (a second pass over the same input: 28,000–30,000 doc/s). On **unique
+documents** the engine is roughly on par with `n_process=4`: in this run from −26% (`md`, `Doc`
+output) to +15% (`sm`, extractor); on 2026-12-10, on the same machine type, v1.1 measured +5–7%.
+Treat differences under ~15% on unique documents as noise.
+
+¹ Three engines with four `_lg` workers each, plus `n_process=4`, do not fit in 15.7 GB of RAM,
+so `_lg` was benchmarked without the projection runners.
 
 All tables, including min–max spread, latency, peak RAM, CPU and init overhead:
 [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md).
@@ -165,9 +176,15 @@ All tables, including min–max spread, latency, peak RAM, CPU and init overhead
   for `it_core_news_sm`, 1,000 docs). `conservative` never explores beyond its budget.
 - **Overhead on small batches.** In bypass mode the engine adds hashing, dedup and cache copies:
   +5–9% over native `nlp.pipe()` on the median of 15 batches of 30 documents.
-- **Single benchmark machine.** All numbers come from one 4-core Linux machine with Italian
-  pipelines and synthetic news-like text; results on other hardware, languages and text
-  distributions may differ. Contributions of benchmark runs are welcome.
+- **Single benchmark machine, noisy numbers.** All numbers come from one 4-core Linux machine with
+  Italian pipelines and synthetic news-like text; between runs, even native spaCy varies by about
+  ±10%. Results on other hardware, languages and text distributions may differ. An independent
+  run on 2 cores / 4 GB confirmed identical outputs and the gains on duplicates and extractors.
+  Contributions of benchmark runs are welcome.
+- **Autotune on noisy machines.** The worker count is chosen from single measurements, so on a
+  noisy machine it can settle on a smaller pool than the best one (in one v1.2 run `_md` and `_lg`
+  stayed on 3 workers instead of 4, about 20% slower). Pass `n_workers` when you know the best
+  value.
 - **Pool start-up.** About 1 s once per engine (spawn + `spacy.load` in every worker); the bypass
   avoids it for small workloads while the pool is cold. With `spawn`, the main script must use
   `if __name__ == "__main__":`.
