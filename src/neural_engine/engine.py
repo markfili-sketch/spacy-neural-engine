@@ -11,7 +11,7 @@ import warnings
 import weakref
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterable, List, Optional
+from typing import Any, Callable, Iterable, List, Optional, Sequence, Union
 
 import spacy
 from spacy.language import Language
@@ -24,12 +24,16 @@ from .intelligence import PerformanceIntelligence, RunRecord
 from .memory_manager import CacheEntry, MemoryManager
 from .profiler import ENGINE_VERSION, HardwareProfile, ResourceProfiler, pipeline_signature
 from .scheduler import MEASURED_MEMORY_MARGIN, VALID_MODES, ExecutionPlan, IntelligentScheduler
+from .verification import DEFAULT_VERIFY_FRACTION, VerifyReport, compare, sample_positions
 from .worker_pool import PersistentWorkerPool, WorkerError
 
 logger = logging.getLogger(__name__)
 
 #: Only workloads at least this large are used to explore/compare worker counts.
 AUTOTUNE_MIN_DOCS = 200
+#: Minimum seconds between two RSS samples of the process tree during a call.
+RSS_SAMPLE_INTERVAL = 0.25
+HEALTH_STATES = ("green", "yellow", "red")
 
 
 class ExtractorNotPicklableWarning(UserWarning):
@@ -57,6 +61,12 @@ class RunMetrics:
         fallback_reason: Set when the pool failed and documents were re-run natively.
         pool_startup_sec: Worker start-up time paid inside this call (cold or resized pool).
         worker_rss_mb: RSS of the largest worker after the call (0 when the pool was not used).
+        health: ``"green"`` (pool healthy), ``"yellow"`` (degraded: a pool failure,
+            a verification mismatch or an in-process extractor) or ``"red"`` (pool
+            disabled, native spaCy only), after this call.
+        health_reason: Why the health is not green.
+        verify: Report of the sampled verification (``None`` when not requested).
+        verify_sec: Time spent re-processing the verification sample natively.
     """
 
     doc_count: int = 0
@@ -75,6 +85,10 @@ class RunMetrics:
     fallback_reason: str = ""
     pool_startup_sec: float = 0.0
     worker_rss_mb: float = 0.0
+    health: str = "green"
+    health_reason: str = ""
+    verify: Optional[VerifyReport] = None
+    verify_sec: float = 0.0
 
 
 def _shutdown(pool: PersistentWorkerPool, adapter: SpacyAdapter) -> None:
@@ -109,6 +123,14 @@ class NeuralEngine:
             when only annotations are needed.
         autotune: Let the scheduler try neighbouring worker counts on large workloads
             and keep the fastest one, using the SQLite history (needs ``auto_profile``).
+        projection: Run only these components (e.g. ``["ner"]``), in the workers and
+            on the native path. Shared ``tok2vec``/``transformer`` layers they listen
+            to are kept automatically; any other dependency must be listed. Attributes
+            set by excluded components stay empty. ``None`` runs the full pipeline.
+        prestart: Start the worker processes in the background as soon as the engine
+            is created, so the first large call does not wait for the whole start-up.
+        verify_fraction: Share of pool-processed documents re-checked against native
+            spaCy when ``process(..., verify=True)`` (at least 8 documents).
     """
 
     def __init__(
@@ -125,11 +147,16 @@ class NeuralEngine:
         bypass_policy: str = "auto",
         transfer_tensors: bool = True,
         autotune: bool = True,
+        projection: Optional[Sequence[str]] = None,
+        prestart: bool = False,
+        verify_fraction: float = DEFAULT_VERIFY_FRACTION,
     ) -> None:
         if mode not in VALID_MODES:
             raise ValueError(f"mode must be one of {VALID_MODES}, got {mode!r}")
         if extractor is not None and not callable(extractor):
             raise TypeError("extractor must be callable")
+        if not 0.0 < verify_fraction <= 1.0:
+            raise ValueError("verify_fraction must be in (0, 1]")
 
         self.nlp = nlp
         self.mode = mode
@@ -142,11 +169,16 @@ class NeuralEngine:
         self._pool_failures = 0
         #: After this many pool failures the engine stays on native spaCy.
         self.max_pool_failures = 2
+        self.verify_fraction = verify_fraction
+        self.transfer_tensors = transfer_tensors
+        self._verify_mismatches = 0
         init_start = time.perf_counter()
 
         self.adapter = SpacyAdapter(nlp)
+        #: Components that actually run (all active pipes unless ``projection`` is set).
+        self.components = self.adapter.set_projection(projection)
         self.hardware: HardwareProfile = ResourceProfiler.detect()
-        self.pipeline_signature = pipeline_signature(nlp)
+        self.pipeline_signature = pipeline_signature(nlp, components=self.components)
         self.intelligence: Optional[PerformanceIntelligence] = (
             PerformanceIntelligence(db_path) if auto_profile else None
         )
@@ -174,12 +206,14 @@ class NeuralEngine:
         self.memory = MemoryManager(cache_mb if smart_cache else 0.0, min_free_ram_mb=min_free)
 
         self.pool = PersistentWorkerPool(
-            self.adapter.resolve_model_source(),
+            self.adapter.worker_source(),
             self.plan.n_workers,
             extractor if self._extractor_picklable else None,
             include_tensors=transfer_tensors,
         )
         self._finalizer = weakref.finalize(self, _shutdown, self.pool, self.adapter)
+        if prestart and self._pool_usable():
+            self.pool.start()  # non-blocking: workers load the model while the caller goes on
         #: Seconds spent in the constructor (profiling, planning, model-source resolution).
         self.init_overhead_sec = time.perf_counter() - init_start
 
@@ -208,14 +242,50 @@ class NeuralEngine:
         """``False`` once the pool failed ``max_pool_failures`` times (native only)."""
         return self._pool_failures < self.max_pool_failures
 
-    def warmup(self) -> float:
-        """Starts the worker pool and waits until every worker has loaded the model.
+    @property
+    def health(self) -> str:
+        """``"green"``, ``"yellow"`` or ``"red"`` (see :class:`RunMetrics`)."""
+        return self._health()[0]
+
+    def _health(self) -> tuple[str, str]:
+        if not self.pool_enabled:
+            return "red", f"worker pool disabled after {self._pool_failures} failures: native spaCy only"
+        reasons = []
+        if self._pool_failures:
+            reasons.append(f"{self._pool_failures} pool failure(s), documents re-run natively")
+        if self._verify_mismatches:
+            reasons.append(f"{self._verify_mismatches} verification mismatch(es)")
+        if not self._extractor_picklable:
+            reasons.append("extractor not picklable: in-process only")
+        return ("yellow", "; ".join(reasons)) if reasons else ("green", "")
+
+    def _pool_usable(self) -> bool:
+        return (
+            self._extractor_picklable
+            and self.pool_enabled
+            and self.bypass_policy != "always"
+            and (self.bypass_policy == "never" or self._max_workers() > 1)
+        )
+
+    def _max_workers(self) -> int:
+        return max(self.plan.candidates or [self.plan.n_workers])
+
+    def warmup(self, wait: bool = True) -> float:
+        """Starts the worker pool ahead of the first large call.
+
+        Args:
+            wait: Block until every worker has loaded the model. With ``False`` the
+                processes start in the background and the call returns at once.
 
         Returns:
-            Seconds spent (the one-off pool initialization overhead).
+            Seconds spent (the one-off pool initialization overhead when waiting).
         """
         self._check_open()
         t0 = time.perf_counter()
+        if not wait:
+            if self._extractor_picklable and self.pool_enabled:
+                self.pool.start()
+            return time.perf_counter() - t0
         if self._extractor_picklable and self.pool_enabled:
             self.pool.ensure_ready()
             list(self.pool.map_chunks([["warmup"]] * self.pool.n_workers))
@@ -223,11 +293,15 @@ class NeuralEngine:
         return time.perf_counter() - t0
 
     # ------------------------------------------------------------- main API
-    def process(self, documents: Iterable[str]) -> List[Any]:
+    def process(self, documents: Iterable[str], verify: Union[bool, float] = False) -> List[Any]:
         """Processes documents, returning results in the original order.
 
         Args:
             documents: Iterable of texts.
+            verify: Re-process a sample of the documents handled by the worker pool
+                with native spaCy and compare the results (``True`` uses
+                ``verify_fraction``; a float in ``(0, 1]`` sets the share). The report
+                is in ``last_metrics.verify``; mismatches turn the health yellow.
 
         Returns:
             One ``Doc`` (``extractor=None``) or extractor result per input text,
@@ -244,6 +318,15 @@ class NeuralEngine:
         start = time.perf_counter()
         own_pid = os.getpid()
         peak = ResourceProfiler.process_tree_rss_mb([own_pid])
+        last_sample = time.perf_counter()
+        if verify is True:
+            verify_fraction = self.verify_fraction
+        elif verify is False or verify is None:
+            verify_fraction = 0.0
+        else:
+            verify_fraction = float(verify)
+            if not 0.0 < verify_fraction <= 1.0:
+                raise ValueError("verify must be a bool or a float in (0, 1]")
 
         texts = documents if isinstance(documents, list) else list(documents)
         prepared = InputManager.prepare(texts)
@@ -274,6 +357,7 @@ class NeuralEngine:
         metrics.bypass_reason = decision.reason
 
         fresh: dict[int, Any] = {}
+        from_pool: List[int] = []
         if missing:
             ordered = InputManager.sort_by_length(missing, prepared.unique_texts, descending=not decision.bypass)
             if decision.bypass:
@@ -315,8 +399,11 @@ class NeuralEngine:
                         if len(values) != len(idx_chunk):
                             raise WorkerError("worker returned a wrong number of results")
                         fresh.update(zip(idx_chunk, values))
+                        from_pool.extend(idx_chunk)
                         done += 1
-                        peak = max(peak, ResourceProfiler.process_tree_rss_mb([own_pid, *self.pool.worker_pids()]))
+                        if time.perf_counter() - last_sample >= RSS_SAMPLE_INTERVAL:
+                            peak = max(peak, ResourceProfiler.process_tree_rss_mb([own_pid, *self.pool.worker_pids()]))
+                            last_sample = time.perf_counter()
                     metrics.worker_rss_mb = self._measure_workers()
                 except WorkerError as exc:
                     self._pool_failures += 1
@@ -329,6 +416,9 @@ class NeuralEngine:
                     metrics.fallback_reason = str(exc)
                     left_texts = [prepared.unique_texts[i] for i in left]
                     fresh.update(zip(left, self.adapter.run_native(left_texts, self.extractor)))
+
+            if verify_fraction > 0:
+                metrics.verify = self._verify(prepared, from_pool, fresh, verify_fraction, metrics)
 
             if self.smart_cache:
                 for i, value in fresh.items():
@@ -355,6 +445,9 @@ class NeuralEngine:
         metrics.throughput_dps = metrics.doc_count / metrics.duration_sec if metrics.duration_sec > 0 else 0.0
         metrics.avg_latency_ms = 1000 * metrics.duration_sec / metrics.doc_count if metrics.doc_count else 0.0
         metrics.peak_ram_mb = peak
+        if verify_fraction > 0 and metrics.verify is None:
+            metrics.verify = VerifyReport()  # nothing went through the pool: nothing to check
+        metrics.health, metrics.health_reason = self._health()
         self.last_metrics = metrics
         self._record(metrics)
         return results
@@ -377,6 +470,41 @@ class NeuralEngine:
             self.scheduler.refit_worker_memory(self.plan, rss)
         return rss
 
+    def _verify(
+        self,
+        prepared: Any,
+        from_pool: List[int],
+        fresh: dict[int, Any],
+        fraction: float,
+        metrics: RunMetrics,
+    ) -> VerifyReport:
+        """Re-runs a sample of the pool results natively and compares them."""
+        t0 = time.perf_counter()
+        first_position: dict[int, int] = {}
+        for pos, u in enumerate(prepared.inverse):
+            first_position.setdefault(u, pos)
+        # the sample is spread over the pool's (longest-first) order, so short and
+        # long documents are both checked; the report is in input order
+        picked = sorted((from_pool[p] for p in sample_positions(len(from_pool), fraction)), key=first_position.get)
+        texts = [prepared.unique_texts[i] for i in picked]
+        native = self.adapter.run_native(texts, self.extractor)
+        report = compare(
+            [first_position[i] for i in picked],
+            texts,
+            [fresh[i] for i in picked],
+            native,
+            is_doc=self.extractor is None,
+            check_tensor=self.transfer_tensors,
+        )
+        if report.mismatches:
+            self._verify_mismatches += len(report.mismatches)
+            logger.warning(
+                "Verification: %d of %d sampled documents differ from native spaCy: %s",
+                len(report.mismatches), report.checked, report.mismatches[:3],
+            )
+        metrics.verify_sec = time.perf_counter() - t0
+        return report
+
     def _check_open(self) -> None:
         if self._closed:
             raise RuntimeError("NeuralEngine is closed")
@@ -387,13 +515,15 @@ class NeuralEngine:
     def _decide_bypass(self, n_docs: int, total_chars: int) -> BypassDecision:
         if n_docs and self._extractor_picklable and not self.pool_enabled:
             return BypassDecision(True, "worker pool disabled after repeated failures")
-        return self.bypass.decide(n_docs, total_chars, self.pool.is_warm, self._extractor_picklable)
+        return self.bypass.decide(
+            n_docs, total_chars, self.pool.is_warm, self._extractor_picklable, max_workers=self._max_workers()
+        )
 
     def _record(self, metrics: RunMetrics) -> None:
         if self.intelligence is None or metrics.processed_count == 0 or metrics.fallback_reason:
             return
         # Pool start-up is a one-off cost: excluding it keeps worker counts comparable.
-        work_sec = metrics.duration_sec - metrics.pool_startup_sec  # pure cache hits say nothing about pool vs native speed
+        work_sec = metrics.duration_sec - metrics.pool_startup_sec - metrics.verify_sec  # pure cache hits say nothing about pool vs native speed
         self.intelligence.record_run(
             RunRecord(
                 engine_version=ENGINE_VERSION,

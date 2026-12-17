@@ -44,6 +44,11 @@ if __name__ == "__main__":             # required by the "spawn" start method
 
     with NeuralEngine(nlp, extractor=entities) as engine:
         ents = engine.process(texts)   # List of extractor results
+
+    # v2: run only what the extractor needs, and spot-check the pool against native spaCy
+    with NeuralEngine(nlp, extractor=entities, projection=["ner"], prestart=True) as engine:
+        ents = engine.process(texts, verify=True)
+        print(engine.last_metrics.verify, engine.health)   # VerifyReport(...), "green"
 ```
 
 | Parameter | Default | Meaning |
@@ -58,8 +63,22 @@ if __name__ == "__main__":             # required by the "spawn" start method
 | `bypass_policy` (keyword) | `"auto"` | `always` (native only) / `never` (pool only) |
 | `transfer_tensors` (keyword) | `True` | send `doc.tensor` back from the workers, so `Doc`s are identical to native spaCy; `False` saves IPC when only annotations are needed |
 | `autotune` (keyword) | `True` | on large workloads, hill-climb over worker counts and keep the fastest (needs `auto_profile`) |
+| `projection` (keyword) | `None` | run only these components, e.g. `["ner"]`, in the workers and on the native path; `tok2vec`/`transformer` layers they listen to are kept automatically, other dependencies must be listed; attributes of the excluded components stay empty |
+| `prestart` (keyword) | `False` | start the worker processes in the background when the engine is created |
+| `verify_fraction` (keyword) | `0.05` | share of pool-processed documents re-checked by `process(..., verify=True)` (at least 8) |
 
-`engine.warmup()` starts the pool ahead of time and returns the seconds spent;
+`engine.process(texts, verify=True)` (or `verify=0.2`) re-processes a sample of the documents
+that went through the pool with native spaCy and compares tokens, tags, morphology, lemmas,
+dependencies, entities, sentences and `doc.tensor` (or the extractor result). The report is in
+`last_metrics.verify`; the results returned are always the pool's.
+
+`engine.health` / `last_metrics.health` is `"green"`, `"yellow"` (degraded: a pool failure with
+native re-run, a verification mismatch, or a non-picklable extractor running in-process; see
+`health_reason`) or `"red"` (pool disabled, native spaCy only), so a service can monitor it
+without parsing logs.
+
+`engine.warmup()` starts the pool ahead of time and returns the seconds spent
+(`warmup(wait=False)` returns at once and lets the workers load in the background);
 `engine.init_overhead_sec` is the cost of the constructor.
 
 Complete examples: [`examples/basic_usage.py`](examples/basic_usage.py),
@@ -75,10 +94,11 @@ Complete examples: [`examples/basic_usage.py`](examples/basic_usage.py),
 | `memory_manager.py` | MemoryManager | monitors free RAM and halves/clears the cache under pressure |
 | `smart_cache.py` | SmartCache | byte-bounded LRU, key `(text_hash, pipeline_signature, extractor_id)` |
 | `intelligence.py` | PerformanceIntelligence | `runs` table (hardware, versions, model, pipeline, mode, workload type, bypass, workers, batch, doc counts, mean length, duration, pool start-up, throughput, peak RAM); `worker_memory` table (largest worker RSS after each pool run); `get_best_config`, `worker_stats`, `should_bypass`, `worker_memory_mb`; v1.0/v1.1 databases are migrated automatically |
-| `bypass_manager.py` | BypassManager | native vs pool: explicit policy → history (estimated latency on similar runs) → cold-start heuristic (`<50` docs or `<25,000` chars while the pool is cold) |
+| `bypass_manager.py` | BypassManager | native vs pool: explicit policy → history (estimated latency on similar runs) → single worker (a pool of 1 adds IPC without parallelism: native) → cold-start heuristic (`<50` docs or `<25,000` chars while the pool is cold) |
+| `verification.py` | — | sampled comparison of pool results with native spaCy (`verify=True`), structured `VerifyReport` |
 | `input_manager.py` | — | validation, blake2b dedup with inverse map, length sorting, chunking |
 | `adapter.py` | SpacyAdapter | native `nlp.pipe()`, `Doc` reconstruction from `DocBin` with `nlp.vocab` (tensors restored), model source for the workers (installed package when identical, otherwise `nlp.to_disk` into a temp dir), cache codec |
-| `engine.py` | NeuralEngine | public API, orchestration, context manager, idempotent `close()` + `weakref.finalize` |
+| `engine.py` | NeuralEngine | public API, orchestration, projection, health, context manager, idempotent `close()` + `weakref.finalize` |
 
 The history requires no benchmark at start-up: every `process()` adds a single INSERT with the
 real metrics, and later runs use them to size the pool and decide the bypass.
@@ -165,6 +185,17 @@ All tables, including min–max spread, latency, peak RAM, CPU and init overhead
   only one path exists in the history for a given size, the cold-start heuristic is used.
 - **Tensor transfer cost.** Sending `doc.tensor` back costs extra IPC (about 4 bytes × width per
   token); pass `transfer_tensors=False` if you only need annotations.
+- **Projection is explicit.** The engine does not guess which components an extractor needs:
+  inferring it from the code could silently switch off a component that a helper function
+  relies on. It keeps the embedding layers a listed component listens to, but other
+  dependencies (e.g. `attribute_ruler` reading the tags of `tagger`) must be listed by you.
+  `verify=True` compares against native spaCy *with the same projection*, so it checks the
+  pool, not your choice of components.
+- **Small machines.** A pool of one worker only adds IPC, so with `bypass_policy="auto"` the
+  engine runs native spaCy whenever the scheduler would use a single worker (for example
+  `balanced` on 2 physical cores). Deduplication and the cache still apply.
+- **Verification cost.** `verify=True` re-runs the sample in the main process (about 5% more
+  work by default); its time is excluded from the history.
 - **Scope.** No GPU support, no distributed computing, no ML-based scheduling.
 
 ## License

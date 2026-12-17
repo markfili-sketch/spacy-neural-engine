@@ -6,7 +6,7 @@ import hashlib
 import logging
 import platform
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Iterable
+from typing import TYPE_CHECKING, Iterable, Optional, Sequence
 
 import psutil
 
@@ -15,7 +15,7 @@ if TYPE_CHECKING:  # pragma: no cover
 
 logger = logging.getLogger(__name__)
 
-ENGINE_VERSION = "1.2.0"
+ENGINE_VERSION = "2.0.0"
 _MB = 1024 * 1024
 _GB = 1024 * 1024 * 1024
 
@@ -125,7 +125,9 @@ class ResourceProfiler:
         return best / _MB
 
 
-def pipeline_signature(nlp: "Language", engine_version: str = ENGINE_VERSION) -> str:
+def pipeline_signature(
+    nlp: "Language", engine_version: str = ENGINE_VERSION, components: Optional[Sequence[str]] = None
+) -> str:
     """Computes a unique signature for a spaCy pipeline.
 
     The hash covers ``(spacy.__version__, engine_version, meta name, meta version,
@@ -135,6 +137,7 @@ def pipeline_signature(nlp: "Language", engine_version: str = ENGINE_VERSION) ->
     Args:
         nlp: The spaCy ``Language`` object.
         engine_version: Engine version string.
+        components: Components that actually run (projection); default ``nlp.pipe_names``.
 
     Returns:
         A 16-hex-char blake2b digest.
@@ -147,6 +150,6 @@ def pipeline_signature(nlp: "Language", engine_version: str = ENGINE_VERSION) ->
         engine_version,
         f"{meta.get('lang', nlp.lang)}_{meta.get('name', 'pipeline')}",
         str(meta.get("version", "0.0.0")),
-        tuple(nlp.pipe_names),
+        tuple(nlp.pipe_names if components is None else components),
     )
     return hashlib.blake2b(repr(parts).encode("utf-8"), digest_size=8).hexdigest()

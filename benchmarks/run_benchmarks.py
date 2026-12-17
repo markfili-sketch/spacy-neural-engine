@@ -310,6 +310,10 @@ def run_model(model: str, args: argparse.Namespace) -> str:
         "NeuralEngine (extractor)": NeuralEngine(nlp, mode=args.mode, extractor=extract_entities_lemmas,
                                                  db_path=db_path),
     }
+    projection = [c.strip() for c in args.projection.split(",") if c.strip()]
+    if projection:
+        engines[f"NeuralEngine (extractor, projection={'+'.join(projection)})"] = NeuralEngine(
+            nlp, mode=args.mode, extractor=extract_entities_lemmas, db_path=db_path, projection=projection)
     if args.extra_workers:
         engines[f"NeuralEngine (Doc, n_workers={args.extra_workers})"] = NeuralEngine(
             nlp, mode=args.mode, db_path=db_path, n_workers=args.extra_workers, autotune=False)
@@ -345,6 +349,20 @@ def run_model(model: str, args: argparse.Namespace) -> str:
                 row.identical = "yes" if same_docs(out, ref_sigs, ref_tensors) else "NO"
                 del out
                 per_runner.setdefault(row.runner, []).append(row)
+
+                if projection:
+                    proj_eng = next(e for e in engines.values() if e.adapter.projection_disabled)
+                    disabled = list(proj_eng.adapter.projection_disabled)
+
+                    def native_projected() -> List[Any]:
+                        with nlp.select_pipes(disable=disabled):
+                            return [extract_entities_lemmas(d) for d in nlp.pipe(texts)]
+
+                    row, out = measure(scenario, f"native spaCy, extractor, projection={'+'.join(projection)}",
+                                       texts, native_projected, all_pool_pids)
+                    row.identical = "yes" if out == ref_ext else "NO"
+                    del out
+                    per_runner.setdefault(row.runner, []).append(row)
 
                 runs = list(engines.items())
                 if scenario == "duplicated":
@@ -386,6 +404,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="Also run NeuralEngine with this explicit n_workers (0 = skip)")
     parser.add_argument("--small-repeats", type=int, default=15,
                         help="Repetitions for the median small-batch (bypass overhead) table (0 = skip)")
+    parser.add_argument("--projection", default="",
+                        help="comma-separated components for extra projection runners (e.g. ner,lemmatizer)")
     parser.add_argument("--output", default=None, help="Also write the Markdown report here")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")

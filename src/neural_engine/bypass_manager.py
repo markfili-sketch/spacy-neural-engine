@@ -33,7 +33,9 @@ class BypassManager:
     2. extractor not picklable -> bypass (it cannot run in workers);
     3. explicit policy (``"always"`` / ``"never"``);
     4. history: estimated latency of native vs pool on similar workloads;
-    5. cold-start heuristic: bypass if ``< 50`` docs or ``< 25 000`` chars,
+    5. single worker: a pool of one process adds IPC without any parallelism,
+       so native spaCy is used;
+    6. cold-start heuristic: bypass if ``< 50`` docs or ``< 25 000`` chars,
        unless the pool is already warm.
 
     Args:
@@ -69,6 +71,7 @@ class BypassManager:
         total_chars: int,
         pool_warm: bool,
         extractor_picklable: bool = True,
+        max_workers: int = 2,
     ) -> BypassDecision:
         """Returns the :class:`BypassDecision` for a workload.
 
@@ -77,6 +80,7 @@ class BypassManager:
             total_chars: Their total characters.
             pool_warm: Whether worker processes are already running.
             extractor_picklable: Whether the extractor can be sent to workers.
+            max_workers: Largest pool size the scheduler may use for this workload.
         """
         if n_docs == 0:
             decision = BypassDecision(True, "all results served by cache")
@@ -87,17 +91,19 @@ class BypassManager:
         elif self.policy == "never":
             decision = BypassDecision(False, "bypass_policy=never")
         else:
-            decision = self._auto(n_docs, total_chars, pool_warm)
+            decision = self._auto(n_docs, total_chars, pool_warm, max_workers)
         logger.debug("Bypass decision for %d docs: %s", n_docs, decision)
         return decision
 
-    def _auto(self, n_docs: int, total_chars: int, pool_warm: bool) -> BypassDecision:
+    def _auto(self, n_docs: int, total_chars: int, pool_warm: bool, max_workers: int = 2) -> BypassDecision:
         if self.intelligence is not None:
             verdict = self.intelligence.should_bypass(
                 self.hw_fingerprint, self.pipeline_signature, n_docs, total_chars / n_docs
             )
             if verdict is not None:
                 return BypassDecision(verdict, "history")
+        if max_workers <= 1:
+            return BypassDecision(True, "single worker: no parallelism, native spaCy is faster")
         small = n_docs < self.min_docs or total_chars < self.min_chars
         if small and not pool_warm:
             return BypassDecision(True, "cold-start heuristic: small workload")
