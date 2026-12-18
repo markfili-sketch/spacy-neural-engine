@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import shutil
+import zlib
 import tempfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, List, Optional, Sequence, Tuple
 
+import numpy
 import spacy
+import srsly
 from spacy.language import Language
 from spacy.tokens import Doc, DocBin
 
@@ -32,12 +36,80 @@ class ModelSource:
         location: Package name or directory path.
         disable: Components to disable when loading.
         temp_dir: Temporary directory owned by the engine (removed on cleanup).
+        fingerprint: For ``"package"`` sources, the :func:`model_fingerprint` of the
+            caller's ``nlp``. Each worker checks that the package it loaded has the
+            same fingerprint and refuses to start otherwise.
     """
 
     kind: str
     location: str
     disable: Tuple[str, ...] = field(default_factory=tuple)
     temp_dir: Optional[str] = None
+    fingerprint: Optional[str] = None
+
+
+_SCALARS = (str, int, float, bool, type(None))
+
+
+def _canonical(value: Any) -> Any:
+    """Makes deserialized component state independent of set iteration order."""
+    if isinstance(value, dict):
+        return sorted(((repr(k), _canonical(v)) for k, v in value.items()), key=lambda kv: kv[0])
+    if isinstance(value, (list, tuple)):
+        items = [_canonical(v) for v in value]
+        # lists of plain values are often serialized sets (e.g. the sentencizer's
+        # punct_chars), whose order changes from one process to the next
+        return sorted(items, key=repr) if all(isinstance(v, _SCALARS) for v in value) else items
+    if isinstance(value, (bytes, bytearray)):
+        return _canonical_bytes(bytes(value))
+    return value
+
+
+def _canonical_bytes(data: bytes) -> bytes:
+    """Digest of serialized state; msgpack payloads are canonicalized first."""
+    try:
+        decoded = srsly.msgpack_loads(data)
+    except Exception:  # noqa: BLE001 - not msgpack: hash the raw bytes
+        return hashlib.blake2b(data, digest_size=16).digest()
+    return hashlib.blake2b(repr(_canonical(decoded)).encode(), digest_size=16).digest()
+
+
+def model_fingerprint(nlp: Language) -> str:
+    """Hash of a pipeline's weights, settings and vectors.
+
+    Covers every component (disabled ones included) through ``to_bytes`` without the
+    vocab, so model weights, labels, patterns and lookup tables are all part of it,
+    plus the shape and a CRC32 checksum of the static vectors. Different weights,
+    settings or vectors give a different fingerprint (code changes in custom
+    components are not covered). Serialized state is canonicalized, so the order of
+    sets does not matter. Measured cost on the Italian models: about 0.1 s for
+    ``*_sm``/``*_md`` and about 0.35 s for ``*_lg`` (500k vectors).
+
+    Args:
+        nlp: The pipeline.
+
+    Returns:
+        A hex digest.
+    """
+    digest = hashlib.blake2b(digest_size=16)
+    digest.update(repr(list(nlp.component_names)).encode())
+    for name, component in nlp.components:
+        digest.update(name.encode())
+        to_bytes = getattr(component, "to_bytes", None)
+        if to_bytes is None:
+            digest.update(type(component).__qualname__.encode())
+            continue
+        try:
+            data = to_bytes(exclude=["vocab"])
+        except TypeError:  # components whose to_bytes takes no exclude argument
+            data = to_bytes()
+        digest.update(_canonical_bytes(data))
+    vectors = nlp.vocab.vectors
+    digest.update(repr(tuple(vectors.shape)).encode())
+    if vectors.size:
+        data = numpy.ascontiguousarray(vectors.data)
+        digest.update(zlib.crc32(memoryview(data).cast("B")).to_bytes(4, "big"))
+    return digest.hexdigest()
 
 
 class SpacyAdapter:
@@ -107,9 +179,12 @@ class SpacyAdapter:
     def resolve_model_source(self) -> ModelSource:
         """Returns (and memoizes) a way for workers to load the same pipeline.
 
-        An installed package is used when its component list matches ``nlp``;
-        otherwise (blank or customised pipelines) ``nlp`` is serialized once to a
-        temporary directory with ``nlp.to_disk``.
+        An installed package is used when its name, version and component list
+        match ``nlp``; the workers then also compare its :func:`model_fingerprint`
+        with the one of ``nlp`` (a fine-tuned or edited model with the same name and
+        version is caught there, see :meth:`use_disk_source`). Otherwise (blank or
+        customised pipelines) ``nlp`` is serialized once to a temporary directory
+        with ``nlp.to_disk``.
 
         Returns:
             The :class:`ModelSource`.
@@ -128,11 +203,25 @@ class SpacyAdapter:
                 same_pipeline = list(pkg_components) == list(self.nlp.component_names)
                 same_version = str(pkg_meta.get("version")) == str(meta.get("version"))
                 if same_pipeline and same_version:
-                    self._source = ModelSource("package", name, disable)
+                    self._source = ModelSource("package", name, disable, fingerprint=model_fingerprint(self.nlp))
                     logger.info("Workers will load installed package %s", name)
                     return self._source
             except Exception as exc:  # noqa: BLE001 - fall back to to_disk
                 logger.debug("Package check failed for %s: %s", name, exc)
+        return self.use_disk_source()
+
+    def use_disk_source(self) -> ModelSource:
+        """Serializes ``nlp`` to a temporary directory and makes workers load it.
+
+        Used directly for pipelines that are not an installed package, and when a
+        worker reports that the installed package differs from ``nlp``.
+
+        Returns:
+            The new :class:`ModelSource`.
+        """
+        if self._source is not None and self._source.kind == "path":
+            return self._source
+        disable = tuple(self.nlp.disabled)
         tmp = tempfile.mkdtemp(prefix="neural_engine_model_")
         model_dir = Path(tmp) / "model"
         self.nlp.to_disk(model_dir)

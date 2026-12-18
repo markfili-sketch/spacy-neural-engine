@@ -42,6 +42,14 @@ class WorkerCrashedError(WorkerError):
     """A worker process died (segfault, OOM kill, ``os._exit``...) while it had work."""
 
 
+class WorkerHungError(WorkerCrashedError):
+    """A worker stayed alive but returned nothing for ``task_timeout`` seconds; it was killed."""
+
+
+class ModelMismatchError(WorkerError):
+    """The installed package a worker loaded differs from the caller's ``nlp`` (fingerprint)."""
+
+
 @dataclass
 class ChunkResult:
     """What a worker sends back for one task.
@@ -94,6 +102,16 @@ def _worker_main(
         import spacy
 
         nlp = spacy.load(source.location, disable=list(source.disable))
+        if source.fingerprint is not None:
+            from .adapter import model_fingerprint
+
+            loaded = model_fingerprint(nlp)
+            if loaded != source.fingerprint:
+                try:
+                    conn.send(("model_mismatch", None, f"{source.location}: fingerprint {loaded} != {source.fingerprint}"))
+                finally:
+                    conn.close()
+                return
     except BaseException as exc:  # noqa: BLE001 - reported to the main process
         try:
             conn.send(("init_error", None, f"{type(exc).__name__}: {exc}"))
@@ -130,6 +148,8 @@ class _Worker:
     inflight: Set[int] = field(default_factory=set)
     #: Set when the pool saw this worker fail; it is replaced before the next task.
     broken: bool = False
+    #: ``perf_counter`` of the last progress (task handed out to an idle worker, or result).
+    last_progress: float = 0.0
 
     def is_dead(self) -> bool:
         if self.broken:
@@ -155,6 +175,9 @@ class PersistentWorkerPool:
         n_workers: Number of worker processes.
         extractor: Optional picklable callable run inside the workers.
         include_tensors: Also send ``doc.tensor`` back (exact ``Doc`` compatibility).
+        task_timeout: Watchdog. A worker that has work but returns nothing for this
+            many seconds is killed and :class:`WorkerHungError` is raised. ``None``
+            disables it.
     """
 
     def __init__(
@@ -163,11 +186,15 @@ class PersistentWorkerPool:
         n_workers: int,
         extractor: Optional[Callable[[Any], Any]] = None,
         include_tensors: bool = True,
+        task_timeout: Optional[float] = None,
     ) -> None:
+        if task_timeout is not None and task_timeout <= 0:
+            raise ValueError("task_timeout must be positive or None")
         self.source = source
         self.n_workers = max(1, int(n_workers))
         self.extractor = extractor
         self.include_tensors = include_tensors
+        self.task_timeout = task_timeout
         self._workers: List[_Worker] = []
         self._lock = threading.Lock()
         self._task_ids = itertools.count()
@@ -223,15 +250,16 @@ class PersistentWorkerPool:
             waiting = [w for w in self._workers if not w.ready]
             by_conn = {w.conn: w for w in waiting}
             by_sentinel = {w.process.sentinel: w for w in waiting}
-            for obj in wait(list(by_conn) + list(by_sentinel), timeout=POLL_INTERVAL):
+            # messages first: a worker that refuses the model writes why, then exits
+            ready = sorted(wait(list(by_conn) + list(by_sentinel), timeout=POLL_INTERVAL), key=lambda o: o not in by_conn)
+            for obj in ready:
                 worker = by_conn.get(obj)
                 if worker is not None:
                     try:
                         status, _, value = worker.conn.recv()
                     except (EOFError, OSError):
                         raise self._crash(worker, "connection closed") from None
-                    if status == "init_error":
-                        raise WorkerError(f"worker initialization failed: {value}")
+                    self._check_init_status(worker, status, value)
                     worker.ready = worker.ready or status == "ready"
                 elif not by_sentinel[obj].ready:
                     raise self._crash(by_sentinel[obj], "process exited while loading")
@@ -290,6 +318,8 @@ class PersistentWorkerPool:
             # 1. hand out work to ready workers with free slots
             for worker in self._workers:
                 while pending and worker.ready and len(worker.inflight) < PREFETCH_PER_WORKER:
+                    if not worker.inflight:
+                        worker.last_progress = time.perf_counter()
                     task_id, texts = pending.popleft()
                     try:
                         worker.conn.send((task_id, texts))
@@ -312,9 +342,9 @@ class PersistentWorkerPool:
                 if status == "ready":
                     worker.ready = True
                     continue
-                if status == "init_error":
-                    raise WorkerError(f"worker initialization failed: {value}")
+                self._check_init_status(worker, status, value)
                 worker.inflight.discard(task_id)
+                worker.last_progress = time.perf_counter()
                 if task_id not in expected:
                     continue  # stale result of an earlier, aborted call
                 if status == "ok":
@@ -327,11 +357,36 @@ class PersistentWorkerPool:
                 worker = by_sentinel.get(obj)
                 if worker is not None and (worker.inflight or not worker.ready):
                     raise self._crash(worker, "process exited")
+            self._check_hung()
 
             # 3. yield every result that is now in order
             while next_pos < len(order) and order[next_pos] in results:
                 yield results.pop(order[next_pos])
                 next_pos += 1
+
+    @staticmethod
+    def _check_init_status(worker: _Worker, status: str, value: Any) -> None:
+        if status == "init_error":
+            raise WorkerError(f"worker initialization failed: {value}")
+        if status == "model_mismatch":
+            worker.broken = True
+            raise ModelMismatchError(f"installed model differs from the caller's pipeline ({value})")
+
+    def _check_hung(self) -> None:
+        """Watchdog: kills a worker that is alive, has work and made no progress."""
+        if self.task_timeout is None:
+            return
+        now = time.perf_counter()
+        for worker in self._workers:
+            if worker.inflight and now - worker.last_progress > self.task_timeout:
+                worker.broken = True
+                pid = worker.process.pid
+                logger.error("Worker pid=%s returned nothing for %.0fs: killing it", pid, self.task_timeout)
+                worker.process.kill()
+                worker.process.join(1.0)
+                raise WorkerHungError(
+                    f"worker pid={pid} made no progress for {self.task_timeout:.0f}s (task_timeout) and was killed"
+                )
 
     def _crash(self, worker: _Worker, reason: str) -> WorkerCrashedError:
         worker.broken = True

@@ -25,7 +25,7 @@ from .memory_manager import CacheEntry, MemoryManager
 from .profiler import ENGINE_VERSION, HardwareProfile, ResourceProfiler, pipeline_signature
 from .scheduler import MEASURED_MEMORY_MARGIN, VALID_MODES, ExecutionPlan, IntelligentScheduler
 from .verification import DEFAULT_VERIFY_FRACTION, VerifyReport, compare, sample_positions
-from .worker_pool import PersistentWorkerPool, WorkerError
+from .worker_pool import ModelMismatchError, PersistentWorkerPool, WorkerError
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +33,8 @@ logger = logging.getLogger(__name__)
 AUTOTUNE_MIN_DOCS = 200
 #: Minimum seconds between two RSS samples of the process tree during a call.
 RSS_SAMPLE_INTERVAL = 0.25
+#: Default watchdog: seconds a busy worker may go without returning a result.
+DEFAULT_TASK_TIMEOUT = 300.0
 HEALTH_STATES = ("green", "yellow", "red")
 
 
@@ -66,7 +68,10 @@ class RunMetrics:
             disabled, native spaCy only), after this call.
         health_reason: Why the health is not green.
         verify: Report of the sampled verification (``None`` when not requested).
-        verify_sec: Time spent re-processing the verification sample natively.
+        verify_sec: Time spent re-processing the verification sample natively
+            (and, with ``strict_verify``, re-running the pool results).
+        verify_rerun: Pool results re-run natively because the strict verification
+            found a mismatch (0 otherwise).
     """
 
     doc_count: int = 0
@@ -89,6 +94,7 @@ class RunMetrics:
     health_reason: str = ""
     verify: Optional[VerifyReport] = None
     verify_sec: float = 0.0
+    verify_rerun: int = 0
 
 
 def _shutdown(pool: PersistentWorkerPool, adapter: SpacyAdapter) -> None:
@@ -131,6 +137,14 @@ class NeuralEngine:
             is created, so the first large call does not wait for the whole start-up.
         verify_fraction: Share of pool-processed documents re-checked against native
             spaCy when ``process(..., verify=True)`` (at least 8 documents).
+        strict_verify: Verify every call (``verify_fraction``, unless ``process`` gets
+            an explicit ``verify``) and, when a sampled document differs, re-run all
+            pool results of that call with native spaCy before returning them. The
+            mismatch counts as a pool failure, so a pool that keeps disagreeing is
+            disabled (health red).
+        task_timeout: Watchdog for workers that stay alive but stop answering: a
+            worker that has work and returns nothing for this many seconds is killed
+            and its unfinished documents are re-run natively. ``None`` disables it.
     """
 
     def __init__(
@@ -150,6 +164,8 @@ class NeuralEngine:
         projection: Optional[Sequence[str]] = None,
         prestart: bool = False,
         verify_fraction: float = DEFAULT_VERIFY_FRACTION,
+        strict_verify: bool = False,
+        task_timeout: Optional[float] = DEFAULT_TASK_TIMEOUT,
     ) -> None:
         if mode not in VALID_MODES:
             raise ValueError(f"mode must be one of {VALID_MODES}, got {mode!r}")
@@ -157,6 +173,8 @@ class NeuralEngine:
             raise TypeError("extractor must be callable")
         if not 0.0 < verify_fraction <= 1.0:
             raise ValueError("verify_fraction must be in (0, 1]")
+        if task_timeout is not None and task_timeout <= 0:
+            raise ValueError("task_timeout must be positive or None")
 
         self.nlp = nlp
         self.mode = mode
@@ -170,6 +188,7 @@ class NeuralEngine:
         #: After this many pool failures the engine stays on native spaCy.
         self.max_pool_failures = 2
         self.verify_fraction = verify_fraction
+        self.strict_verify = strict_verify
         self.transfer_tensors = transfer_tensors
         self._verify_mismatches = 0
         init_start = time.perf_counter()
@@ -210,6 +229,7 @@ class NeuralEngine:
             self.plan.n_workers,
             extractor if self._extractor_picklable else None,
             include_tensors=transfer_tensors,
+            task_timeout=task_timeout,
         )
         self._finalizer = weakref.finalize(self, _shutdown, self.pool, self.adapter)
         if prestart and self._pool_usable():
@@ -287,13 +307,13 @@ class NeuralEngine:
                 self.pool.start()
             return time.perf_counter() - t0
         if self._extractor_picklable and self.pool_enabled:
-            self.pool.ensure_ready()
+            self._ensure_pool_ready()
             list(self.pool.map_chunks([["warmup"]] * self.pool.n_workers))
             self._measure_workers()
         return time.perf_counter() - t0
 
     # ------------------------------------------------------------- main API
-    def process(self, documents: Iterable[str], verify: Union[bool, float] = False) -> List[Any]:
+    def process(self, documents: Iterable[str], verify: Optional[Union[bool, float]] = None) -> List[Any]:
         """Processes documents, returning results in the original order.
 
         Args:
@@ -302,6 +322,7 @@ class NeuralEngine:
                 with native spaCy and compare the results (``True`` uses
                 ``verify_fraction``; a float in ``(0, 1]`` sets the share). The report
                 is in ``last_metrics.verify``; mismatches turn the health yellow.
+                ``None`` (default) means ``False``, or ``True`` with ``strict_verify``.
 
         Returns:
             One ``Doc`` (``extractor=None``) or extractor result per input text,
@@ -319,9 +340,11 @@ class NeuralEngine:
         own_pid = os.getpid()
         peak = ResourceProfiler.process_tree_rss_mb([own_pid])
         last_sample = time.perf_counter()
+        if verify is None:
+            verify = self.strict_verify
         if verify is True:
             verify_fraction = self.verify_fraction
-        elif verify is False or verify is None:
+        elif verify is False:
             verify_fraction = 0.0
         else:
             verify_fraction = float(verify)
@@ -390,7 +413,7 @@ class NeuralEngine:
                 text_chunks = [[prepared.unique_texts[i] for i in c] for c in chunks]
                 done = 0
                 try:
-                    metrics.pool_startup_sec = self.pool.ensure_ready()
+                    metrics.pool_startup_sec = self._ensure_pool_ready()
                     for idx_chunk, result in zip(chunks, self.pool.map_chunks(text_chunks)):
                         if result.kind == "docbin":
                             values: List[Any] = self.adapter.docs_from_docbin(result.payload, result.tensors)
@@ -419,6 +442,8 @@ class NeuralEngine:
 
             if verify_fraction > 0:
                 metrics.verify = self._verify(prepared, from_pool, fresh, verify_fraction, metrics)
+                if self.strict_verify and metrics.verify.mismatches:
+                    self._rerun_after_mismatch(prepared, from_pool, fresh, metrics)
 
             if self.smart_cache:
                 for i, value in fresh.items():
@@ -504,6 +529,39 @@ class NeuralEngine:
             )
         metrics.verify_sec = time.perf_counter() - t0
         return report
+
+    def _ensure_pool_ready(self) -> float:
+        """Waits for the workers; switches to a serialized copy of ``nlp`` if the
+        installed package they loaded is not the caller's model."""
+        try:
+            return self.pool.ensure_ready()
+        except ModelMismatchError as exc:
+            t0 = time.perf_counter()
+            logger.warning("%s; workers will load a serialized copy of the pipeline instead", exc)
+            self.pool.close(timeout=2.0, force=True)
+            self.adapter.use_disk_source()
+            self.pool.source = self.adapter.worker_source()
+            return (time.perf_counter() - t0) + self.pool.ensure_ready()
+
+    def _rerun_after_mismatch(
+        self, prepared: Any, from_pool: List[int], fresh: dict[int, Any], metrics: RunMetrics
+    ) -> None:
+        """Strict verification: replaces every pool result of this call with native output."""
+        t0 = time.perf_counter()
+        self._pool_failures += 1
+        texts = [prepared.unique_texts[i] for i in from_pool]
+        fresh.update(zip(from_pool, self.adapter.run_native(texts, self.extractor)))
+        metrics.verify_rerun = len(from_pool)
+        metrics.verify_sec += time.perf_counter() - t0
+        metrics.fallback_reason = (
+            f"strict verification: {len(metrics.verify.mismatches)} sampled mismatch(es), "
+            f"{len(from_pool)} pool results re-run natively"
+        )
+        logger.warning(
+            "%s%s", metrics.fallback_reason, "" if self.pool_enabled else " (pool disabled from now on)"
+        )
+        if not self.pool_enabled:
+            self.pool.close(timeout=2.0, force=True)
 
     def _check_open(self) -> None:
         if self._closed:

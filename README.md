@@ -66,11 +66,17 @@ if __name__ == "__main__":             # required by the "spawn" start method
 | `projection` (keyword) | `None` | run only these components, e.g. `["ner"]`, in the workers and on the native path; `tok2vec`/`transformer` layers they listen to are kept automatically, other dependencies must be listed; attributes of the excluded components stay empty |
 | `prestart` (keyword) | `False` | start the worker processes in the background when the engine is created |
 | `verify_fraction` (keyword) | `0.05` | share of pool-processed documents re-checked by `process(..., verify=True)` (at least 8) |
+| `strict_verify` (keyword) | `False` | verify every call and, if a sampled document differs, re-run all pool results of that call with native spaCy before returning them |
+| `task_timeout` (keyword) | `300.0` | watchdog: a worker that has work and returns nothing for this many seconds is killed and its documents are re-run natively; `None` disables it |
 
 `engine.process(texts, verify=True)` (or `verify=0.2`) re-processes a sample of the documents
 that went through the pool with native spaCy and compares tokens, tags, morphology, lemmas,
 dependencies, entities, sentences and `doc.tensor` (or the extractor result). The report is in
-`last_metrics.verify`; the results returned are always the pool's.
+`last_metrics.verify`. By default the results returned are the pool's. With
+`strict_verify=True` every call is verified (unless `process` gets `verify=False`) and a single
+mismatch makes the engine re-run all the pool results of that call with native spaCy, so the
+caller gets native output (`last_metrics.verify_rerun` counts them). The mismatch counts as a
+pool failure: after two, the pool is disabled and the health turns red.
 
 `engine.health` / `last_metrics.health` is `"green"`, `"yellow"` (degraded: a pool failure with
 native re-run, a verification mismatch, or a non-picklable extractor running in-process; see
@@ -97,7 +103,7 @@ Complete examples: [`examples/basic_usage.py`](examples/basic_usage.py),
 | `bypass_manager.py` | BypassManager | native vs pool: explicit policy → history (estimated latency on similar runs) → single worker (a pool of 1 adds IPC without parallelism: native) → cold-start heuristic (`<50` docs or `<25,000` chars while the pool is cold) |
 | `verification.py` | — | sampled comparison of pool results with native spaCy (`verify=True`), structured `VerifyReport` |
 | `input_manager.py` | — | validation, blake2b dedup with inverse map, length sorting, chunking |
-| `adapter.py` | SpacyAdapter | native `nlp.pipe()`, `Doc` reconstruction from `DocBin` with `nlp.vocab` (tensors restored), model source for the workers (installed package when identical, otherwise `nlp.to_disk` into a temp dir), cache codec |
+| `adapter.py` | SpacyAdapter | native `nlp.pipe()`, `Doc` reconstruction from `DocBin` with `nlp.vocab` (tensors restored), model source for the workers (installed package when name, version, components and `model_fingerprint` match, otherwise `nlp.to_disk` into a temp dir), cache codec |
 | `engine.py` | NeuralEngine | public API, orchestration, projection, health, context manager, idempotent `close()` + `weakref.finalize` |
 
 The history requires no benchmark at start-up: every `process()` adds a single INSERT with the
@@ -110,20 +116,23 @@ real metrics, and later runs use them to size the pool and decide the bypass.
 | A worker dies during a task (segfault, OOM kill, `os._exit`) | detected through its process sentinel (no hang); the unfinished documents are re-run with native spaCy, so no document is lost; `last_metrics.fallback_reason` is set and a warning is logged |
 | A worker dies while idle | it is replaced before new tasks are sent; nothing is lost and the other workers are untouched |
 | Worker initialization error (model cannot be loaded) | native fallback; after 2 failures the pool is disabled for that engine |
+| The installed package differs from your `nlp` (fine-tuned or edited weights with the same name and version) | each worker compares the `model_fingerprint` of what it loaded with yours and refuses to start; the engine then serializes your `nlp` and restarts the workers from it (a warning is logged, no document is affected) |
+| A worker stays alive but stops answering (deadlock, endless loop) | after `task_timeout` seconds without a result it is killed and its documents are re-run natively (`WorkerHungError` in `fallback_reason`) |
+| Strict verification finds a mismatch | all pool results of the call are replaced by native output; counts as a pool failure |
 | The extractor raises | `ExtractorError` is raised to the caller with the offending text; the pool stays up |
 | Non-picklable extractor (e.g. a `lambda`) | `ExtractorNotPicklableWarning` and in-process execution |
 
 ## Tests
 
 ```bash
-pytest     # 83 tests, ~40 s
+pytest     # 90 tests, ~40 s
 ```
 
 They cover every module: profiler and fingerprint, SQLite schema and queries, all mode budgets,
 batching, LRU and memory limits (also during `process()`), RAM pressure, dedup and ordering,
 independence of duplicated `Doc`s and of the cache, bypass decisions (heuristic, history,
 policies), worker crashes (during a task, while idle, at initialization), extractor errors, no
-zombie processes, autotuning and hill climbing, measured worker memory, projection, health states, sampled verification, the single-worker bypass, background start-up, v1.0 database migration, and outputs identical to native spaCy
+zombie processes, autotuning and hill climbing, measured worker memory, projection, health states, sampled and strict verification, model fingerprints, the hung-worker watchdog, the single-worker bypass, background start-up, v1.0 database migration, and outputs identical to native spaCy
 (all `it_core_news_sm` annotations and `doc.tensor`/`similarity()` when the model is installed). CI (`.github/workflows/tests.yml`) runs the suite on Python 3.10–3.13 (Linux) and
 3.12 (macOS, Windows), plus a job with the real model and a reduced benchmark.
 
@@ -212,7 +221,17 @@ All tables, including min–max spread, latency, peak RAM, CPU and init overhead
   engine runs native spaCy whenever the scheduler would use a single worker (for example
   `balanced` on 2 physical cores). Deduplication and the cache still apply.
 - **Verification cost.** `verify=True` re-runs the sample in the main process (about 5% more
-  work by default); its time is excluded from the history.
+  work by default); its time is excluded from the history. Verification is a sample: with
+  `strict_verify` a systematic error is caught and corrected, but a rare error on a document
+  outside the sample is not.
+- **Model fingerprint.** It covers weights, component settings, patterns, lookup tables and
+  static vectors (CRC32 of the vector table), not the code of custom components. It costs about
+  0.1 s (`_sm`/`_md`) to 0.35 s (`_lg`) when the engine is created and again in each worker at
+  start-up, and only when the workers would load an installed package.
+- **Watchdog.** A hung worker is detected only after `task_timeout` seconds (default 300) without
+  any result. If the hang is caused by the text itself, the native re-run in the main process
+  can hang too. A very slow but legitimate task (huge documents on a large model) needs a
+  larger `task_timeout`.
 - **Scope.** No GPU support, no distributed computing, no ML-based scheduling.
 
 ## License
