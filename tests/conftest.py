@@ -26,6 +26,16 @@ def crashing_extractor(doc: Any) -> int:
     return len(doc)
 
 
+def hanging_extractor(doc: Any) -> int:
+    """Blocks forever in a worker (never in the test process) on texts containing ``HANG``."""
+    if "HANG" in doc.text and os.getpid() != int(os.environ["NE_TEST_MAIN_PID"]):
+        import time
+
+        while True:
+            time.sleep(60)
+    return len(doc)
+
+
 def failing_extractor(doc: Any) -> int:
     """Raises on texts containing ``BOOM`` (a bug in user code)."""
     if "BOOM" in doc.text:
