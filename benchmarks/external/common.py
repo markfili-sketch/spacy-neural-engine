@@ -60,6 +60,17 @@ def joblib_task(model, texts, extractor):
     return [extractor(d) for d in _NLP[model].pipe(texts)]
 
 
+def joblib_ner_task(model, texts):
+    """Entities only. Lives in this module: joblib re-creates __main__ globals on every call."""
+    import spacy
+
+    key = model + "/ner"
+    if key not in _NLP:
+        _NLP[key] = spacy.load(model)
+        _NLP[key].select_pipes(enable=["tok2vec", "ner"])
+    return [entities(d) for d in _NLP[key].pipe(texts)]
+
+
 def run_joblib(model, texts, extractor):
     from joblib import Parallel, delayed
 
