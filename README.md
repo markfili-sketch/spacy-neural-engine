@@ -197,7 +197,7 @@ All tables, including min–max spread, latency, peak RAM, CPU and init overhead
 - **Few, very long documents.** Below 50 documents a cold engine uses native spaCy, on one core,
   however long the texts are. Pass `bypass_policy="never"` in that case
   (not with 2.1.0, see below).
-- **Defects of 2.1.0, fixed after it.** Workers ignored a customized tokenizer (special cases, infix
+- **Defects of 2.1.0, fixed in 2.1.1.** Workers ignored a customized tokenizer (special cases, infix
   rules, a Chinese user dictionary) and returned results of the standard one without an error; and
   the pool could freeze on long documents. With 2.1.0, use `bypass_policy="always"` in these cases.
 - **Autotune needs a few large runs.** The worker count is learned from real workloads (200+

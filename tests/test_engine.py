@@ -24,7 +24,7 @@ def _alive(pids):
 
 
 def test_version_and_exports():
-    assert neural_engine.__version__ == "2.1.0"
+    assert neural_engine.__version__ == "2.1.1"
     assert neural_engine.NeuralEngine is NeuralEngine
 
 
