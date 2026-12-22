@@ -1,0 +1,217 @@
+{
+ "plain": {
+  "documents": 300,
+  "engine_sec": 3.9,
+  "workers": 3,
+  "batch": 13,
+  "bypass": false,
+  "fallback": "",
+  "health": "green",
+  "verify_checked": 15,
+  "verify_mismatches": 0,
+  "native_sec": 3.9,
+  "different": {
+   "docs": 0
+  }
+ },
+ "long_articles_en": {
+  "documents": 24,
+  "engine_sec": 32.8,
+  "workers": 0,
+  "batch": 0,
+  "bypass": true,
+  "fallback": "",
+  "health": "green",
+  "verify_checked": 0,
+  "verify_mismatches": 0
+ },
+ "long_articles_it": {
+  "documents": 24,
+  "engine_sec": 28.9,
+  "workers": 0,
+  "batch": 0,
+  "bypass": true,
+  "fallback": "",
+  "health": "green",
+  "verify_checked": 0,
+  "verify_mismatches": 0
+ },
+ "long_articles_extractor": {
+  "documents": 24,
+  "engine_sec": 32.7,
+  "workers": 0,
+  "batch": 0,
+  "bypass": true,
+  "fallback": "",
+  "health": "green",
+  "verify_checked": 0,
+  "verify_mismatches": 0
+ },
+ "long_articles_native": {
+  "documents": 24,
+  "characters": 1810029,
+  "native_sec": 31.6
+ },
+ "tokenizer_special_case": {
+  "documents": 300,
+  "engine_sec": 3.4,
+  "workers": 3,
+  "batch": 13,
+  "bypass": false,
+  "fallback": "",
+  "health": "yellow",
+  "verify_checked": 15,
+  "verify_mismatches": 15,
+  "native_sec": 3.9,
+  "different": {
+   "docs": 296,
+   "tokens": 296,
+   "tags": 296,
+   "morph": 296,
+   "lemmas": 296,
+   "deps": 296,
+   "ents": 280,
+   "sents": 296,
+   "norms": 296,
+   "tensor": 296
+  }
+ },
+ "tokenizer_infixes": {
+  "documents": 300,
+  "engine_sec": 3.6,
+  "workers": 3,
+  "batch": 13,
+  "bypass": false,
+  "fallback": "",
+  "health": "yellow",
+  "verify_checked": 15,
+  "verify_mismatches": 11,
+  "native_sec": 3.9,
+  "different": {
+   "docs": 169,
+   "tokens": 169,
+   "tags": 169,
+   "morph": 169,
+   "lemmas": 169,
+   "deps": 169,
+   "ents": 155,
+   "sents": 169,
+   "norms": 169,
+   "tensor": 169
+  },
+  "infixes_removed": 1
+ },
+ "zh_user_dictionary": {
+  "documents": 200,
+  "engine_sec": 5.8,
+  "workers": 3,
+  "batch": 9,
+  "bypass": false,
+  "fallback": "",
+  "health": "yellow",
+  "verify_checked": 10,
+  "verify_mismatches": 2,
+  "native_sec": 5.5,
+  "different": {
+   "docs": 32,
+   "tokens": 32,
+   "tags": 32,
+   "morph": 32,
+   "lemmas": 32,
+   "deps": 32,
+   "ents": 31,
+   "sents": 32,
+   "norms": 32,
+   "tensor": 32
+  }
+ },
+ "entity_ruler": {
+  "documents": 300,
+  "engine_sec": 3.9,
+  "workers": 3,
+  "batch": 13,
+  "bypass": false,
+  "fallback": "",
+  "health": "green",
+  "verify_checked": 15,
+  "verify_mismatches": 0,
+  "native_sec": 3.7,
+  "different": {
+   "docs": 0
+  }
+ },
+ "span_ruler": {
+  "documents": 300,
+  "engine_sec": 4.0,
+  "workers": 3,
+  "batch": 13,
+  "bypass": false,
+  "fallback": "",
+  "health": "green",
+  "verify_checked": 15,
+  "verify_mismatches": 0,
+  "native_sec": 3.8,
+  "different": {
+   "docs": 0
+  }
+ },
+ "custom_component": {
+  "documents": 300,
+  "engine_sec": 5.0,
+  "workers": 3,
+  "batch": 13,
+  "bypass": false,
+  "fallback": "worker initialization failed: ValueError: [E002] Can't find factory for 'count_long' for language English (en). This usually happens when spaCy calls `nlp.create_pipe` with a custom component name that's not registered on the current language class. If you're using a custom component, make sure you've added the decorator `@Language.component` (for function components) or `@Language.factory` (for class components).\n\nAvailable factories: merge_noun_chunks, merge_entities, merge_subtokens, ja.morphologizer, attribute_ruler, entity_linker, entity_ruler, lemmatizer, textcat, token_splitter, doc_cleaner, tok2vec, senter, morphologizer, spancat, spancat_singlelabel, future_entity_ruler, span_ruler, trainable_lemmatizer, textcat_multilabel, span_finder, ner, beam_ner, parser, beam_parser, tagger, nn_labeller, sentencizer, en.lemmatizer",
+  "health": "yellow",
+  "verify_checked": 0,
+  "verify_mismatches": 0,
+  "native_sec": 3.2,
+  "different": {
+   "docs": 0
+  }
+ },
+ "odd_strings": {
+  "documents": 100,
+  "engine_sec": 4.3,
+  "workers": 3,
+  "batch": 5,
+  "bypass": false,
+  "fallback": "",
+  "health": "green",
+  "verify_checked": 8,
+  "verify_mismatches": 0,
+  "native_sec": 2.2,
+  "different": {
+   "docs": 0
+  }
+ },
+ "60_long_articles_doc": {
+  "hung_after_sec": 150,
+  "stack": [
+   "File \"/usr/local/lib/python3.13/multiprocessing/connection.py\", line 389 in _send",
+   "File \"/usr/local/lib/python3.13/multiprocessing/connection.py\", line 426 in _send_bytes",
+   "File \"/usr/local/lib/python3.13/multiprocessing/connection.py\", line 211 in send",
+   "File \"/home/user/spacy-neural-engine/src/neural_engine/worker_pool.py\", line 325 in map_chunks",
+   "File \"/home/user/spacy-neural-engine/src/neural_engine/engine.py\", line 417 in process",
+   "File \"/home/user/spacy-neural-engine/benchmarks/external/run_stress.py\", line 29 in run",
+   "File \"/home/user/spacy-neural-engine/benchmarks/external/run_stress.py\", line 53 in long_articles",
+   "File \"/home/user/spacy-neural-engine/benchmarks/external/run_stress.py\", line 71 in case_60_long_articles_doc"
+  ]
+ },
+ "60_long_articles_extractor": {
+  "documents": 60,
+  "engine_sec": 59.5,
+  "workers": 3,
+  "batch": 4,
+  "bypass": false,
+  "fallback": "",
+  "health": "green",
+  "verify_checked": 8,
+  "verify_mismatches": 0
+ },
+ "60_long_articles_np4": {
+  "documents": 60,
+  "characters": 3829791,
+  "sec": 28.4
+ }
+}

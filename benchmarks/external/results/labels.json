@@ -1,0 +1,72 @@
+{
+ "pud_en": {
+  "sentences": 1000,
+  "native": {
+   "words_f1": 98.79,
+   "upos_f1": 94.51
+  },
+  "engine": {
+   "words_f1": 98.79,
+   "upos_f1": 94.51
+  },
+  "engine_workers": 3
+ },
+ "pud_it": {
+  "sentences": 1000,
+  "native": {
+   "words_f1": 99.71,
+   "upos_f1": 93.45
+  },
+  "engine": {
+   "words_f1": 99.71,
+   "upos_f1": 93.45
+  },
+  "engine_workers": 3
+ },
+ "pud_zh": {
+  "sentences": 1000,
+  "native": {
+   "words_f1": 78.92,
+   "upos_f1": 56.04
+  },
+  "engine": {
+   "words_f1": 78.92,
+   "upos_f1": 56.04
+  },
+  "engine_workers": 3
+ },
+ "gsd_zh": {
+  "sentences": 500,
+  "native": {
+   "words_f1": 78.99,
+   "upos_f1": 58.54
+  },
+  "engine": {
+   "words_f1": 78.99,
+   "upos_f1": 58.54
+  },
+  "engine_workers": 0
+ },
+ "segmentation_gsd_zh": {
+  "jieba": {
+   "words_f1": 79.89,
+   "chars_per_sec": 377883
+  },
+  "thulac": {
+   "words_f1": 78.32,
+   "chars_per_sec": 61989
+  },
+  "snownlp": {
+   "words_f1": 78.6,
+   "chars_per_sec": 10537
+  },
+  "spacy zh tokenizer (pkuseg)": {
+   "words_f1": 78.99,
+   "chars_per_sec": 48365
+  },
+  "spacy zh full pipeline": {
+   "words_f1": 78.99,
+   "chars_per_sec": 7239
+  }
+ }
+}

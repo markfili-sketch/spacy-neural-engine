@@ -66,6 +66,24 @@ def case_long_articles_extractor(data):
     return run(spacy.load(c.MODELS["en"]), texts, native=False, extractor=c.entities)
 
 
+def case_60_long_articles_doc(data):
+    """Added after the first run: under 50 documents the engine never starts the pool."""
+    return long_articles(data, "en", "balanced", 60)
+
+
+def case_60_long_articles_extractor(data):
+    texts = c.load_articles(data, "en")[:60]
+    return run(spacy.load(c.MODELS["en"]), texts, native=False, extractor=c.entities)
+
+
+def case_60_long_articles_np4(data):
+    """Reference: the same texts with nlp.pipe(n_process=4)."""
+    nlp, texts = spacy.load(c.MODELS["en"]), c.load_articles(data, "en")[:60]
+    t0 = time.perf_counter()
+    list(nlp.pipe(texts, n_process=c.N_PROCESS, batch_size=4))
+    return {"documents": len(texts), "characters": sum(map(len, texts)), "sec": round(time.perf_counter() - t0, 1)}
+
+
 def case_long_articles_native(data):
     """Reference time of the first long-article case without the engine."""
     nlp, texts = spacy.load(c.MODELS["en"]), c.load_articles(data, "en")[:24]
@@ -128,8 +146,9 @@ def case_odd_strings(data):
 
 
 def main(data, out_path):
-    results = {}
-    cases = [n for n in globals() if n.startswith("case_")]
+    path = Path(out_path)
+    results = json.loads(path.read_text()) if path.exists() else {}  # finished cases are kept
+    cases = [n for n in globals() if n.startswith("case_") and n[5:] not in results]
     for name in cases:
         proc = subprocess.Popen([sys.executable, "-W", "ignore", __file__, "--case", name, str(data)],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
@@ -144,7 +163,7 @@ def main(data, out_path):
             stack = proc.communicate()[1]
             results[name[5:]] = {"hung_after_sec": LIMIT, "stack": [ln.strip() for ln in stack.splitlines() if "File" in ln][:8]}
         print(name[5:], results[name[5:]], flush=True)
-        Path(out_path).write_text(json.dumps(results, indent=1, ensure_ascii=False) + "\n")
+        path.write_text(json.dumps(results, indent=1, ensure_ascii=False) + "\n")
 
 
 if __name__ == "__main__":
