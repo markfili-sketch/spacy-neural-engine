@@ -18,7 +18,7 @@ before the results; what was added later is marked. Raw numbers: `results/`; tab
    the baseline the same advantage.
 5. Running only the entity component (`projection`) is a real gain: about 2 times in English and
    Italian. In Chinese the planned test is a tie.
-6. For a single run in a new process it is slower than `n_process=4`, by 1.3 to 2.8 times.
+6. For a single run in a new process it is slower than `n_process=4`, by 1.5 to 2.8 times.
 
 ## Speed
 
