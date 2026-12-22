@@ -10,6 +10,12 @@ SQLite. CPU only, single machine.
 Design goal: **never compromise correctness** (outputs are verified identical to native spaCy in
 the tests and in the benchmarks) and never pay the pool overhead when it does not pay off.
 
+**When it helps, and when it does not** ([tests on public data](https://github.com/markfili-sketch/spacy-neural-engine/blob/external-tests/benchmarks/external/RESULTS.md), 4 cores, English, Italian and
+Chinese): it is 2.5–3.4× faster than plain `nlp.pipe()`, but on distinct texts it is on par with
+`nlp.pipe(texts, n_process=4, batch_size=max(1, len(texts) // 32))`. It pays off in a long-lived process that
+runs only some components (`projection`) or sees the same texts again. For a single run in a
+new process, `n_process` with a suitable batch size is faster (1.5–2.8× in those tests).
+
 ## Installation
 
 ```bash
@@ -125,7 +131,7 @@ real metrics, and later runs use them to size the pool and decide the bypass.
 ## Tests
 
 ```bash
-pytest     # 90 tests, ~40 s
+pytest     # 92 tests, ~60 s
 ```
 
 They cover every module: profiler and fingerprint, SQLite schema and queries, all mode budgets,
@@ -163,7 +169,14 @@ autotune (it settled on 4 workers). Every engine output is verified identical to
 | `it_core_news_lg` | 5,000 docs | 190 | 542 | 532 | 556 | not run¹ |
 | `it_core_news_lg` | 3,000 docs, 50% duplicates | 201 | 595 | 1,126 | 1,379 | not run¹ |
 
-What holds in every run: **duplicates** (about 2× `n_process=4`, the work is done once),
+**How to read this table.** The `n_process=4` column uses spaCy's default batch size of 1,000, which
+splits these datasets unevenly among the processes and slows that baseline down. In the
+[tests on public data](https://github.com/markfili-sketch/spacy-neural-engine/blob/external-tests/benchmarks/external/RESULTS.md), with one batch per 1/32 of the documents, `n_process=4` ties with the
+engine on distinct texts (ratio 1.02–1.09 for `Doc` output). The gain on duplicates comes from
+processing each text once: `dict.fromkeys(texts)` gives `n_process=4` most of the same advantage (the
+engine is then 1.13–1.24× faster, and joblib workers are as fast or faster).
+
+What holds in every run: **duplicates** (about 2× `n_process=4` without deduplication),
 **projection** (+18–26% over the same extractor engine without it, in every `sm`/`md` scenario)
 and the **cache** (a second pass over the same input: 28,000–30,000 doc/s). On **unique
 documents** the engine is roughly on par with `n_process=4`: in this run from −26% (`md`, `Doc`
@@ -178,6 +191,15 @@ All tables, including min–max spread, latency, peak RAM, CPU and init overhead
 
 ## Known limitations
 
+- **Peak RAM in the reports is a sum of RSS**, which counts the pages shared by forked processes once
+  per process and so overstates `n_process=4`. Counting shared pages once (PSS), the engine and
+  `n_process=4` use about the same memory (English: 1,997 and 1,902 MB).
+- **Few, very long documents.** Below 50 documents a cold engine uses native spaCy, on one core,
+  however long the texts are. Pass `bypass_policy="never"` in that case
+  (not with 2.1.0, see below).
+- **Defects of 2.1.0, fixed after it.** Workers ignored a customized tokenizer (special cases, infix
+  rules, a Chinese user dictionary) and returned results of the standard one without an error; and
+  the pool could freeze on long documents. With 2.1.0, use `bypass_policy="always"` in these cases.
 - **Autotune needs a few large runs.** The worker count is learned from real workloads (200+
   documents): the first runs explore (two starting points, then one neighbour at a time), and
   each pool resize costs one start-up (about 1 s). In the
@@ -224,9 +246,9 @@ All tables, including min–max spread, latency, peak RAM, CPU and init overhead
   work by default); its time is excluded from the history. Verification is a sample: with
   `strict_verify` a systematic error is caught and corrected, but a rare error on a document
   outside the sample is not.
-- **Model fingerprint.** It covers weights, component settings, patterns, lookup tables and
-  static vectors (CRC32 of the vector table), not the code of custom components. It costs about
-  0.1 s (`_sm`/`_md`) to 0.35 s (`_lg`) when the engine is created and again in each worker at
+- **Model fingerprint.** It covers the tokenizer, weights, component settings, patterns, lookup
+  tables and static vectors (CRC32 of the vector table), not the code of custom components. It costs
+  about 0.1 s (`_sm`/`_md`) to 0.35 s (`_lg`), or about 1 s for Chinese pipelines, when the engine is created and again in each worker at
   start-up, and only when the workers would load an installed package.
 - **Watchdog.** A hung worker is detected only after `task_timeout` seconds (default 300) without
   any result. If the hang is caused by the text itself, the native re-run in the main process
