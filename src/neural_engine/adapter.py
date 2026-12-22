@@ -48,6 +48,10 @@ class ModelSource:
     fingerprint: Optional[str] = None
 
 
+#: Larger tokenizer states (Chinese dictionaries: 65 MB) are hashed as they are: they are written in
+#: a fixed order, and canonicalizing them takes about 4 s instead of less than 1 s. Were the order
+#: to differ, the workers would only fall back to a serialized copy of the pipeline.
+RAW_TOKENIZER_BYTES = 5_000_000
 _SCALARS = (str, int, float, bool, type(None))
 
 
@@ -103,7 +107,10 @@ def model_fingerprint(nlp: Language) -> str:
             data = to_bytes(exclude=["vocab"])
         except TypeError:  # components whose to_bytes takes no exclude argument
             data = to_bytes()
-        digest.update(_canonical_bytes(data))
+        if name == "tokenizer" and len(data) > RAW_TOKENIZER_BYTES:
+            digest.update(hashlib.blake2b(data, digest_size=16).digest())
+        else:
+            digest.update(_canonical_bytes(data))
     vectors = nlp.vocab.vectors
     digest.update(repr(tuple(vectors.shape)).encode())
     if vectors.size:
