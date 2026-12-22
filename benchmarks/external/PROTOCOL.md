@@ -32,7 +32,8 @@ Models: `en_core_web_sm` (MIT), `it_core_news_sm` (CC BY-NC-SA 3.0, non-commerci
   dependencies, entities (with ids), sentence starts, norms, tensor (atol 1e-5). Count of differing
   documents. Control: native spaCy against itself with another batch size, because batching alone can
   change floating-point results.
-- **T2 speed, distinct paragraphs.** 8 disjoint slices per language (en, it 800; zh 400). Engine slices
+- **T2 speed, distinct paragraphs.** 8 disjoint slices of 400 per language (planned 800 for en and it, halved for
+  running time after a trial of the script on 40 documents, before the real runs). Engine slices
   1-3 count as learning (the README says autotune needs a few runs), 4-8 as steady state. Runner
   order rotates. Measure: median over slices 4-8 of the paired ratio engine / baseline.
 - **T3 speed, repeated texts.** Real repetition: one row per question, text = its paragraph.

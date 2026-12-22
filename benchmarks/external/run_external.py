@@ -18,7 +18,7 @@ import common as c
 from neural_engine import NeuralEngine
 
 SLICES, LEARNING = 8, 3
-SLICE_SIZE = {"en": 800, "it": 800, "zh": 400}
+SLICE_SIZE = {"en": 400, "it": 400, "zh": 400}
 
 
 def timed(fn):
