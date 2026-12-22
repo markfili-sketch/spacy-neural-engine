@@ -11,6 +11,7 @@ from __future__ import annotations
 import itertools
 import logging
 import multiprocessing as mp
+import queue
 import threading
 import time
 from collections import deque
@@ -89,6 +90,23 @@ def _process_texts(
     return ChunkResult("docbin", DocBin(docs=docs, store_user_data=True).to_bytes(), len(texts), tensors)
 
 
+def _receive_tasks(conn: Connection, tasks: "queue.SimpleQueue[Any]") -> None:
+    """Reads tasks from the pipe in a background thread of the worker.
+
+    The main process sends the next task while the worker is still busy. If nobody
+    read it, a task larger than the pipe buffer would block the main process in
+    ``send`` while the worker blocks sending a large result: a deadlock.
+    """
+    while True:
+        try:
+            message = conn.recv()
+        except (EOFError, OSError):  # main process went away
+            message = None
+        tasks.put(message)
+        if message is None:
+            return
+
+
 def _worker_main(
     conn: Connection,
     source: ModelSource,
@@ -119,11 +137,10 @@ def _worker_main(
             conn.close()
         return
     conn.send(("ready", None, os.getpid()))
+    tasks: "queue.SimpleQueue[Any]" = queue.SimpleQueue()
+    threading.Thread(target=_receive_tasks, args=(conn, tasks), daemon=True).start()
     while True:
-        try:
-            message = conn.recv()
-        except (EOFError, OSError):  # main process went away
-            break
+        message = tasks.get()
         if message is None:
             break
         task_id, texts = message

@@ -77,8 +77,8 @@ def _canonical_bytes(data: bytes) -> bytes:
 def model_fingerprint(nlp: Language) -> str:
     """Hash of a pipeline's weights, settings and vectors.
 
-    Covers every component (disabled ones included) through ``to_bytes`` without the
-    vocab, so model weights, labels, patterns and lookup tables are all part of it,
+    Covers the tokenizer (rules, special cases, user dictionary) and every component
+    (disabled ones included) through ``to_bytes`` without the vocab, so model weights, labels, patterns and lookup tables are all part of it,
     plus the shape and a CRC32 checksum of the static vectors. Different weights,
     settings or vectors give a different fingerprint (code changes in custom
     components are not covered). Serialized state is canonicalized, so the order of
@@ -93,7 +93,7 @@ def model_fingerprint(nlp: Language) -> str:
     """
     digest = hashlib.blake2b(digest_size=16)
     digest.update(repr(list(nlp.component_names)).encode())
-    for name, component in nlp.components:
+    for name, component in [("tokenizer", nlp.tokenizer), *nlp.components]:
         digest.update(name.encode())
         to_bytes = getattr(component, "to_bytes", None)
         if to_bytes is None:
