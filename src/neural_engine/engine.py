@@ -158,9 +158,9 @@ class NeuralEngine:
             main process, which can hang too if a text is the cause. ``"raise"`` raises
             :class:`WorkerHungError` instead: its ``documents`` are the positions of the
             suspect texts, and the results already received stay in the Smart Cache, so
-            the call can be repeated without those texts. Together with
-            ``bypass_policy="never"`` no text runs in the main process, except the
-            samples of a verification.
+            the call can be repeated without those texts. With ``bypass_policy="never"``
+            texts then run in the main process only to verify a sample or after a worker
+            crash.
     """
 
     def __init__(

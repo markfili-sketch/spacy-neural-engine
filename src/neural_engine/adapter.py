@@ -97,8 +97,8 @@ def model_fingerprint(nlp: Language) -> str:
     (disabled ones included) through ``to_bytes`` without the vocab, so model weights, labels, patterns and lookup tables are all part of it,
     plus the shape and a CRC32 checksum of the static vectors. Different weights,
     settings or vectors give a different fingerprint. Of a custom component without
-    ``to_bytes`` only the type name is covered, and its code never is. Serialized state is canonicalized, so the order of
-    sets does not matter. Measured cost on the Italian models: about 0.1 s for
+    ``to_bytes`` only the type name is covered, and its code never is. Serialized state
+    is canonicalized, so the order of sets does not matter. Measured cost on the Italian models: about 0.1 s for
     ``*_sm``/``*_md`` and about 0.35 s for ``*_lg`` (500k vectors).
 
     Args:

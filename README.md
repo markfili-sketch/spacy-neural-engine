@@ -164,19 +164,31 @@ Each scenario runs several times on different datasets of the same shape; the re
 median and min–max throughput, mean latency per document, peak RAM (process + children), system
 CPU %, initialization overhead, and checks that every output is identical to native spaCy.
 
-Median throughput (doc/s) over 3 repetitions, v2.0.0, 4 physical cores, `balanced` mode with
-autotune (it settled on 4 workers). Every engine output is verified identical to native spaCy,
-`doc.tensor` included. "Projection" is the extractor engine with `projection=["ner", "lemmatizer"]`
-(the extractor reads entities and lemmas; `tok2vec` is kept automatically):
+Median throughput (doc/s) over 3 repetitions, v2.2.0, 4 physical cores, `balanced` mode with
+autotune (it settled on 4 workers for every model). Every engine output is verified identical to native
+spaCy, `doc.tensor` included. "Projection" is the extractor engine with
+`projection=["ner", "lemmatizer"]` (the extractor reads entities and lemmas; `tok2vec` is kept automatically):
 
 | Model | Scenario | Native | `n_process=4` | Engine (Doc) | Engine (extractor) | Engine (extractor + projection) |
 |---|---|---:|---:|---:|---:|---:|
-| `it_core_news_sm` | 5,000 docs | 196 | 481 | 426 | 554 | 656 |
-| `it_core_news_sm` | 3,000 docs, 50% duplicates | 206 | 539 | 1,073 | 1,269 | 1,559 |
-| `it_core_news_md` | 5,000 docs | 188 | 500 | 370 | 412 | 518 |
-| `it_core_news_md` | 3,000 docs, 50% duplicates | 194 | 494 | 572 | 1,309 | 1,622 |
-| `it_core_news_lg` | 5,000 docs | 190 | 542 | 532 | 556 | not run¹ |
-| `it_core_news_lg` | 3,000 docs, 50% duplicates | 201 | 595 | 1,126 | 1,379 | not run¹ |
+| `it_core_news_sm` | 5,000 docs | 249 | 739 | 829 | 934 | 1,099 |
+| `it_core_news_sm` | 3,000 docs, 50% duplicates | 270 | 728 | 1,584 | 1,851 | 2,231 |
+| `it_core_news_md` | 5,000 docs | 236 | 691 | 683 | 803 | 945 |
+| `it_core_news_md` | 3,000 docs, 50% duplicates | 235 | 626 | 1,340 | 1,584 | 1,842 |
+| `it_core_news_lg` | 5,000 docs | 221 | 602 | 660 | 773 | not run¹ |
+| `it_core_news_lg` | 3,000 docs, 50% duplicates | 235 | 582 | 1,374 | 1,346 | not run¹ |
+
+Peak memory in MB for the 5,000 documents, main process and children. RSS counts the pages shared by
+forked processes once per process; **PSS divides them among the processes, so it is the memory really used**:
+
+| Model | `n_process=4` RSS | `n_process=4` PSS | Engine (Doc) RSS | Engine (Doc) PSS |
+|---|---:|---:|---:|---:|
+| `it_core_news_sm` | 8,507 | 3,810 | 3,276 | 3,089 |
+| `it_core_news_md` | 9,418 | 4,134 | 4,299 | 4,112 |
+| `it_core_news_lg` | 11,595 | 4,363 | 6,878 | 6,698 |
+
+By PSS the engine uses 19% less with the small model, the same with the medium one and **54% more with
+the large one**: each of its workers has its own copy of the vectors, which forked processes share.
 
 **How to read this table.** The `n_process=4` column uses spaCy's default batch size of 1,000, which
 splits these datasets unevenly among the processes and slows that baseline down. In the
@@ -185,24 +197,22 @@ engine on distinct texts (ratio 1.02–1.09 for `Doc` output). The gain on dupli
 processing each text once: `dict.fromkeys(texts)` gives `n_process=4` most of the same advantage (the
 engine is then 1.13–1.24× faster, and joblib workers are as fast or faster).
 
-What holds in every run: **duplicates** (about 2× `n_process=4` without deduplication),
-**projection** (+18–26% over the same extractor engine without it, in every `sm`/`md` scenario)
-and the **cache** (a second pass over the same input: 28,000–30,000 doc/s). On **unique
-documents** the engine is roughly on par with `n_process=4`: in this run from −26% (`md`, `Doc`
-output) to +15% (`sm`, extractor); on 2026-12-10, on the same machine type, v1.1 measured +5–7%.
-Treat differences under ~15% on unique documents as noise.
+What holds in every run: **duplicates** (2.1–2.4× `n_process=4` without deduplication, `Doc` output),
+**projection** (+13–21% over the same extractor engine without it) and the **cache** (a second pass over
+the same input: over 31,000 doc/s). On **unique documents** the engine went from −1% to +12% against
+`n_process=4` with `Doc` output, and from +16% to +28% with an extractor. Treat differences under ~15% on
+unique documents as noise: throughput between runs of the same benchmark varies by 10–20%.
 
-¹ Three engines with four `_lg` workers each, plus `n_process=4`, do not fit in 15.7 GB of RAM,
-so `_lg` was benchmarked without the projection runners.
+¹ Three engines with four `_lg` workers each, plus `n_process=4`, do not fit in 15.7 GB of RAM.
 
 All tables, including min–max spread, latency, peak RAM, CPU and init overhead:
 [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md).
 
 ## Known limitations
 
-- **Memory: read the PSS column.** RSS counts the pages shared by forked processes once per process
-  and so overstates `n_process=4`; PSS (Linux only) divides them among the processes. By PSS the engine and
-  `n_process=4` use similar amounts of memory.
+- **Memory with large vectors.** Every worker loads its own copy of the static vectors (393–573 MB for
+  `_lg`), so with these models the engine uses more memory than `n_process=4`, whose forked processes share
+  them on Linux (see the PSS table above).
 - **Few, very long documents.** Below 50 documents a cold engine uses the pool only from 400,000
   characters on, when no text holds more than a quarter of them. Measured on 4 cores with `_sm` models,
   start-up included: 4 texts of 100,000 characters +11–12%, 20 of 20,000 characters +20–34%; at 200,000
@@ -213,10 +223,10 @@ All tables, including min–max spread, latency, peak RAM, CPU and init overhead
 - **Autotune needs a few large runs.** The worker count is learned from real workloads (200+
   documents): the first runs explore (two starting points, then one neighbour at a time, three
   runs each), and each pool resize costs one start-up (about 1 s). In the
-  benchmark this shows as a low minimum in the first scenario (e.g. 405 doc/s vs a 609 median
-  for `it_core_news_sm`, 1,000 docs). `conservative` never explores beyond its budget.
+  benchmark this shows as a low minimum of the 5,000-document scenario (712 doc/s vs an 829 median
+  for `it_core_news_sm`, still on 3 workers). `conservative` never explores beyond its budget.
 - **Overhead on small batches.** In bypass mode the engine adds hashing, dedup and cache copies:
-  +5–9% over native `nlp.pipe()` on the median of 15 batches of 30 documents.
+  +5–10% over native `nlp.pipe()` on the median of 15 batches of 30 documents.
 - **Single benchmark machine, noisy numbers.** All numbers come from one 4-core Linux machine with
   Italian pipelines and synthetic news-like text; between runs, even native spaCy varies by about
   ±10%. Results on other hardware, languages and text distributions may differ. An independent
