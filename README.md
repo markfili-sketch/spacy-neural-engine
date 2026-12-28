@@ -10,7 +10,7 @@ SQLite. CPU only, single machine.
 Design goal: **never compromise correctness** (outputs are verified identical to native spaCy in
 the tests and in the benchmarks) and never pay the pool overhead when it does not pay off.
 
-**When it helps, and when it does not** ([tests on public data](https://github.com/markfili-sketch/spacy-neural-engine/blob/external-tests/benchmarks/external/RESULTS.md), 4 cores, English, Italian and
+**When it helps, and when it does not** ([tests on public data](https://github.com/markfili-sketch/spacy-neural-engine/blob/main/benchmarks/external/RESULTS.md), 4 cores, English, Italian and
 Chinese): it is 2.5–3.4× faster than plain `nlp.pipe()`, but on distinct texts it is on par with
 `nlp.pipe(texts, n_process=4, batch_size=max(1, len(texts) // 32))`. It pays off in a long-lived process that
 runs only some components (`projection`) or sees the same texts again. For a single run in a
@@ -29,6 +29,10 @@ From source (with test dependencies):
 git clone https://github.com/markfili-sketch/spacy-neural-engine && cd spacy-neural-engine
 python -m pip install -e ".[test]"
 ```
+
+**New in 2.2.0:** tasks limited in characters (3× faster with a few very long texts among short ones),
+autotune on medians, projection dependencies, `on_hung_worker`, `CustomComponentWarning` and
+`ProjectionWarning`, a better first estimate of the workers' memory.
 
 Requirements: Python ≥ 3.10, `spacy>=3.5,<4`, `psutil`. `pytest` for the tests only.
 
@@ -68,12 +72,13 @@ if __name__ == "__main__":             # required by the "spawn" start method
 | `cache_max_mb` (keyword) | mode budget | cache limit in MB |
 | `bypass_policy` (keyword) | `"auto"` | `always` (native only) / `never` (pool only) |
 | `transfer_tensors` (keyword) | `True` | send `doc.tensor` back from the workers, so `Doc`s are identical to native spaCy; `False` saves IPC when only annotations are needed |
-| `autotune` (keyword) | `True` | on large workloads, hill-climb over worker counts and keep the fastest (needs `auto_profile`) |
-| `projection` (keyword) | `None` | run only these components, e.g. `["ner"]`, in the workers and on the native path; `tok2vec`/`transformer` layers they listen to are kept automatically, other dependencies must be listed; attributes of the excluded components stay empty |
+| `autotune` (keyword) | `True` | on large workloads, measure other worker counts (three runs each, compared by their median) and move to one only if it is over 10% faster (needs `auto_profile`) |
+| `projection` (keyword) | `None` | run only these components, e.g. `["ner"]`, in the workers and on the native path; what they cannot work without is kept automatically (`engine.components` lists what runs), and a `ProjectionWarning` names what can still influence them; attributes of the excluded components stay empty |
 | `prestart` (keyword) | `False` | start the worker processes in the background when the engine is created |
 | `verify_fraction` (keyword) | `0.05` | share of pool-processed documents re-checked by `process(..., verify=True)` (at least 8) |
 | `strict_verify` (keyword) | `False` | verify every call and, if a sampled document differs, re-run all pool results of that call with native spaCy before returning them |
-| `task_timeout` (keyword) | `300.0` | watchdog: a worker that has work and returns nothing for this many seconds is killed and its documents are re-run natively; `None` disables it |
+| `task_timeout` (keyword) | `300.0` | watchdog: a worker that has work and returns nothing for this many seconds is killed and `on_hung_worker` applies; `None` disables it |
+| `on_hung_worker` (keyword) | `"native"` | `"native"` re-runs the unfinished documents in the main process, which can hang too if a text is the cause; `"raise"` raises `WorkerHungError`, whose `documents` are the positions of the suspect texts, and keeps the results already received in the cache |
 
 `engine.process(texts, verify=True)` (or `verify=0.2`) re-processes a sample of the documents
 that went through the pool with native spaCy and compares tokens, tags, morphology, lemmas,
@@ -101,12 +106,13 @@ Complete examples: [`examples/basic_usage.py`](examples/basic_usage.py),
 | Module | Component | Responsibility |
 |---|---|---|
 | `profiler.py` | ResourceProfiler | physical/logical cores, total/free RAM, CPU architecture, `hw_fingerprint`, `pipeline_signature` (spaCy, engine, model name/version, active pipes) |
-| `scheduler.py` | IntelligentScheduler | level 1: workers within the mode's CPU/RAM budget and the RAM per worker (measured on this machine when available, otherwise estimated from the model size), or the historically fastest; autotune: on workloads of 200+ docs, measures the mode's count and the physical core count, then hill-climbs (best ± 1, down to half the mode's count) and keeps the one with the best characters/s (pool start-up excluded); level 2: batch from target characters / mean length, ≥8 tasks per worker, reduced when in-flight memory would not fit in free RAM |
+| `scheduler.py` | IntelligentScheduler | level 1: workers within the mode's CPU/RAM budget and the RAM per worker (measured on this machine when available, otherwise estimated from the model size), or the historically fastest; autotune: on workloads of 200+ docs, measures the mode's count and the physical core count, then hill-climbs (best ± 1, down to half the mode's count) by median characters/s over at least 3 runs (pool start-up excluded), and leaves the mode's count only for a gain over 10%; level 2: batch from target characters / mean length, ≥8 tasks per worker, at most twice the average characters in a task ([measured](benchmarks/batching/RESULTS.md)), reduced when in-flight memory would not fit in free RAM |
 | `worker_pool.py` | PersistentWorkerPool | own `spawn` worker processes, each with a private duplex pipe (no shared queue lock, no `multiprocessing.Pool` internals); each worker runs `spacy.load` once (package name or path, never a pickled `nlp`); returns `DocBin` bytes + `doc.tensor` arrays, or extractor results; at most 2 tasks in flight per worker; crash detection via process sentinels; zombie-free shutdown |
 | `memory_manager.py` | MemoryManager | monitors free RAM and halves/clears the cache under pressure |
 | `smart_cache.py` | SmartCache | byte-bounded LRU, key `(text_hash, pipeline_signature, extractor_id)` |
 | `intelligence.py` | PerformanceIntelligence | `runs` table (hardware, versions, model, pipeline, mode, workload type, bypass, workers, batch, doc counts, mean length, duration, pool start-up, throughput, peak RAM); `worker_memory` table (largest worker RSS after each pool run); `get_best_config`, `worker_stats`, `should_bypass`, `worker_memory_mb`; v1.0/v1.1 databases are migrated automatically |
-| `bypass_manager.py` | BypassManager | native vs pool: explicit policy → history (estimated latency on similar runs) → single worker (a pool of 1 adds IPC without parallelism: native) → cold-start heuristic (`<50` docs or `<25,000` chars while the pool is cold) |
+| `bypass_manager.py` | BypassManager | native vs pool: explicit policy → history (estimated latency on similar runs) → single worker (a pool of 1 adds IPC without parallelism: native) → cold-start heuristic (`<50` docs or `<25,000` chars while the pool is cold, unless the few documents hold ≥400,000 chars and none holds over a quarter of them) |
+| `dependencies.py` | — | which annotations each component reads and writes (spaCy's metadata, plus a table for what it does not declare, lemmatizer modes and ruler patterns); which components are custom |
 | `verification.py` | — | sampled comparison of pool results with native spaCy (`verify=True`), structured `VerifyReport` |
 | `input_manager.py` | — | validation, blake2b dedup with inverse map, length sorting, chunking |
 | `adapter.py` | SpacyAdapter | native `nlp.pipe()`, `Doc` reconstruction from `DocBin` with `nlp.vocab` (tensors restored), model source for the workers (installed package when name, version, components and `model_fingerprint` match, otherwise `nlp.to_disk` into a temp dir), cache codec |
@@ -123,24 +129,27 @@ real metrics, and later runs use them to size the pool and decide the bypass.
 | A worker dies while idle | it is replaced before new tasks are sent; nothing is lost and the other workers are untouched |
 | Worker initialization error (model cannot be loaded) | native fallback; after 2 failures the pool is disabled for that engine |
 | The installed package differs from your `nlp` (fine-tuned or edited weights with the same name and version) | each worker compares the `model_fingerprint` of what it loaded with yours and refuses to start; the engine then serializes your `nlp` and restarts the workers from it (a warning is logged, no document is affected) |
-| A worker stays alive but stops answering (deadlock, endless loop) | after `task_timeout` seconds without a result it is killed and its documents are re-run natively (`WorkerHungError` in `fallback_reason`) |
+| A worker stays alive but stops answering (deadlock, endless loop) | after `task_timeout` seconds without a result it is killed and its documents are re-run natively (`WorkerHungError` in `fallback_reason`), or the error is raised with `on_hung_worker="raise"` |
 | Strict verification finds a mismatch | all pool results of the call are replaced by native output; counts as a pool failure |
 | The extractor raises | `ExtractorError` is raised to the caller with the offending text; the pool stays up |
+| Custom components in the pipeline | `CustomComponentWarning` when the engine is created: the workers rebuild them from their configuration, and the fingerprint does not cover their code or unserialized state |
 | Non-picklable extractor (e.g. a `lambda`) | `ExtractorNotPicklableWarning` and in-process execution |
 
 ## Tests
 
 ```bash
-pytest     # 92 tests, ~60 s
+pytest     # 119 tests, ~90 s
 ```
 
 They cover every module: profiler and fingerprint, SQLite schema and queries, all mode budgets,
 batching, LRU and memory limits (also during `process()`), RAM pressure, dedup and ordering,
 independence of duplicated `Doc`s and of the cache, bypass decisions (heuristic, history,
 policies), worker crashes (during a task, while idle, at initialization), extractor errors, no
-zombie processes, autotuning and hill climbing, measured worker memory, projection, health states, sampled and strict verification, model fingerprints, the hung-worker watchdog, the single-worker bypass, background start-up, v1.0 database migration, and outputs identical to native spaCy
-(all `it_core_news_sm` annotations and `doc.tensor`/`similarity()` when the model is installed). CI (`.github/workflows/tests.yml`) runs the suite on Python 3.10–3.13 (Linux) and
-3.12 (macOS, Windows), plus a job with the real model and a reduced benchmark.
+zombie processes, autotuning and hill climbing, measured worker memory, projection, health states, sampled and strict verification, model fingerprints, projection dependencies, custom components, the hung-worker watchdog, the single-worker bypass, background start-up, v1.0 database migration, and outputs identical to native spaCy
+(all `it_core_news_sm` annotations and `doc.tensor`/`similarity()` when the model is installed). `tests/test_invariants.py` compares random sessions (texts,
+tokenizers, projections, cache sizes, repeated calls) with native spaCy; set `NE_FUZZ_SESSIONS` to run more. CI (`.github/workflows/tests.yml`) runs the suite on Python 3.10–3.13 (Linux) and
+3.12 (macOS, Windows), and again with the real model on Python 3.10, 3.12 and 3.13 (Linux) and 3.12
+(macOS, Windows), plus a reduced benchmark.
 
 ## Benchmarks
 
@@ -171,7 +180,7 @@ autotune (it settled on 4 workers). Every engine output is verified identical to
 
 **How to read this table.** The `n_process=4` column uses spaCy's default batch size of 1,000, which
 splits these datasets unevenly among the processes and slows that baseline down. In the
-[tests on public data](https://github.com/markfili-sketch/spacy-neural-engine/blob/external-tests/benchmarks/external/RESULTS.md), with one batch per 1/32 of the documents, `n_process=4` ties with the
+[tests on public data](https://github.com/markfili-sketch/spacy-neural-engine/blob/main/benchmarks/external/RESULTS.md), with one batch per 1/32 of the documents, `n_process=4` ties with the
 engine on distinct texts (ratio 1.02–1.09 for `Doc` output). The gain on duplicates comes from
 processing each text once: `dict.fromkeys(texts)` gives `n_process=4` most of the same advantage (the
 engine is then 1.13–1.24× faster, and joblib workers are as fast or faster).
@@ -191,18 +200,19 @@ All tables, including min–max spread, latency, peak RAM, CPU and init overhead
 
 ## Known limitations
 
-- **Peak RAM in the reports is a sum of RSS**, which counts the pages shared by forked processes once
-  per process and so overstates `n_process=4`. Counting shared pages once (PSS), the engine and
-  `n_process=4` use about the same memory (English: 1,997 and 1,902 MB).
-- **Few, very long documents.** Below 50 documents a cold engine uses native spaCy, on one core,
-  however long the texts are. Pass `bypass_policy="never"` in that case
-  (not with 2.1.0, see below).
+- **Memory: read the PSS column.** RSS counts the pages shared by forked processes once per process
+  and so overstates `n_process=4`; PSS (Linux only) divides them among the processes. By PSS the engine and
+  `n_process=4` use similar amounts of memory.
+- **Few, very long documents.** Below 50 documents a cold engine uses the pool only from 400,000
+  characters on, when no text holds more than a quarter of them. Measured on 4 cores with `_sm` models,
+  start-up included: 4 texts of 100,000 characters +11–12%, 20 of 20,000 characters +20–34%; at 200,000
+  characters in all, or with only two texts, native spaCy is faster. One very long text is never split.
 - **Defects of 2.1.0, fixed in 2.1.1.** Workers ignored a customized tokenizer (special cases, infix
   rules, a Chinese user dictionary) and returned results of the standard one without an error; and
   the pool could freeze on long documents. With 2.1.0, use `bypass_policy="always"` in these cases.
 - **Autotune needs a few large runs.** The worker count is learned from real workloads (200+
-  documents): the first runs explore (two starting points, then one neighbour at a time), and
-  each pool resize costs one start-up (about 1 s). In the
+  documents): the first runs explore (two starting points, then one neighbour at a time, three
+  runs each), and each pool resize costs one start-up (about 1 s). In the
   benchmark this shows as a low minimum in the first scenario (e.g. 405 doc/s vs a 609 median
   for `it_core_news_sm`, 1,000 docs). `conservative` never explores beyond its budget.
 - **Overhead on small batches.** In bypass mode the engine adds hashing, dedup and cache copies:
@@ -212,10 +222,10 @@ All tables, including min–max spread, latency, peak RAM, CPU and init overhead
   ±10%. Results on other hardware, languages and text distributions may differ. An independent
   run on 2 cores / 4 GB confirmed identical outputs and the gains on duplicates and extractors.
   Contributions of benchmark runs are welcome.
-- **Autotune on noisy machines.** The worker count is chosen from single measurements, so on a
-  noisy machine it can settle on a smaller pool than the best one (in one v1.2 run `_md` and `_lg`
-  stayed on 3 workers instead of 4, about 20% slower). Pass `n_workers` when you know the best
-  value.
+- **Autotune on noisy machines.** Medians over three runs or more ignore a single disturbed run, and
+  differences up to 10% do not move the pool, so a worker count up to 10% faster than the mode's own can be
+  missed. If two of the first three runs of a count are disturbed, the engine can still settle on
+  another one. Pass `n_workers` when you know the best value.
 - **Pool start-up.** About 1 s once per engine (spawn + `spacy.load` in every worker); the bypass
   avoids it for small workloads while the pool is cold. With `spawn`, the main script must use
   `if __name__ == "__main__":`.
@@ -223,22 +233,38 @@ All tables, including min–max spread, latency, peak RAM, CPU and init overhead
   time; for one-shot workloads without repetition use `smart_cache=False`. The size of cached
   `Doc`s is estimated, not measured exactly. Extractor results for duplicated texts are the same
   object, not copies.
-- **Worker memory before the first run.** Until a worker has been measured on this machine, its
-  RAM is estimated as `150 MB + 2.5 × model size on disk`, which can be far off: measured on
-  4 cores, `it_core_news_sm` 189 MB estimated vs 195 MB real, `_md` 279 vs 371, `_lg` 1,654 vs
-  932. After the first pool run the real RSS (+15% margin) replaces the estimate, is stored in
-  the history and is used by every later engine; if it lowers the RAM cap, the pool shrinks
-  before the next call.
-- **History.** The native/pool bypass comparison uses the mean throughput of similar runs; while
+- **Worker memory before the first run.** Until a worker has been measured on this machine, its RAM is
+  estimated from the files of the model ([`benchmarks/worker_memory.py`](benchmarks/worker_memory.py)).
+  Fitted on the first seven models, then checked on the last two:
+
+  | Model | Up to 2.1.1 (MB) | Now (MB) | Measured (MB) |
+  |---|---:|---:|---:|
+  | `en_core_web_sm` | 186 | 179 | 180 |
+  | `it_core_news_sm` | 189 | 191 | 156 |
+  | `zh_core_web_sm` | 338 | 483 | 483 |
+  | `en_core_web_md` | 285 | 396 | 389 |
+  | `it_core_news_md` | 279 | 367 | 363 |
+  | `en_core_web_lg` | 1,211 | 778 | 760 |
+  | `it_core_news_lg` | 1,654 | 927 | 914 |
+  | `de_core_news_md` | 300 | 461 | 460 |
+  | `fr_core_news_lg` | 1,680 | 986 | 1,120 |
+
+  Transformer models were not checked. After the first pool run the real RSS (+15% margin) replaces the
+  estimate, is stored in the history and is used by every later engine; if it lowers the RAM cap, the
+  pool shrinks before the next call.
+- **History.** The native/pool bypass comparison uses the median throughput of similar runs; while
   only one path exists in the history for a given size, the cold-start heuristic is used.
 - **Tensor transfer cost.** Sending `doc.tensor` back costs extra IPC (about 4 bytes × width per
   token); pass `transfer_tensors=False` if you only need annotations.
-- **Projection is explicit.** The engine does not guess which components an extractor needs:
-  inferring it from the code could silently switch off a component that a helper function
-  relies on. It keeps the embedding layers a listed component listens to, but other
-  dependencies (e.g. `attribute_ruler` reading the tags of `tagger`) must be listed by you.
-  `verify=True` compares against native spaCy *with the same projection*, so it checks the
-  pool, not your choice of components.
+- **Projection.** The engine does not guess which components an *extractor* needs. It does keep what the
+  listed *components* cannot work without: English `["lemmatizer"]` also runs `tagger`, `parser` and
+  `attribute_ruler` (alone it gave a different lemma for 29% of the tokens), Italian `["lemmatizer"]` only
+  `tok2vec`. Weaker influences give a `ProjectionWarning` instead, because including them would cost the
+  speed the projection is for: `ner` does not cross the sentence boundaries set by `parser`, and without it
+  2 to 9 texts in 400 had different entities (Chinese, English and Italian `_sm`). List `parser` too for
+  the entities of the full pipeline. Custom components should declare what they read with
+  `requires=[...]`. `verify=True` compares against native spaCy *with the same projection*, so it checks
+  the pool, not your choice of components.
 - **Small machines.** A pool of one worker only adds IPC, so with `bypass_policy="auto"` the
   engine runs native spaCy whenever the scheduler would use a single worker (for example
   `balanced` on 2 physical cores). Deduplication and the cache still apply.
@@ -247,12 +273,13 @@ All tables, including min–max spread, latency, peak RAM, CPU and init overhead
   `strict_verify` a systematic error is caught and corrected, but a rare error on a document
   outside the sample is not.
 - **Model fingerprint.** It covers the tokenizer, weights, component settings, patterns, lookup
-  tables and static vectors (CRC32 of the vector table), not the code of custom components. It costs
+  tables and static vectors (CRC32 of the vector table), not the code of custom components, nor state
+  they do not serialize (a `CustomComponentWarning` says so; check them with `verify=True`). It costs
   about 0.1 s (`_sm`/`_md`) to 0.35 s (`_lg`), or about 1 s for Chinese pipelines, when the engine is created and again in each worker at
   start-up, and only when the workers would load an installed package.
 - **Watchdog.** A hung worker is detected only after `task_timeout` seconds (default 300) without
   any result. If the hang is caused by the text itself, the native re-run in the main process
-  can hang too. A very slow but legitimate task (huge documents on a large model) needs a
+  can hang too: use `on_hung_worker="raise"` with `bypass_policy="never"` for texts you do not trust. A very slow but legitimate task (huge documents on a large model) needs a
   larger `task_timeout`.
 - **Scope.** No GPU support, no distributed computing, no ML-based scheduling.
 
