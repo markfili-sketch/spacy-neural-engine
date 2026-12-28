@@ -96,17 +96,26 @@ def extract_entities_lemmas(doc: Any) -> Dict[str, Any]:
 
 # ------------------------------------------------------------------ measuring
 class PeakRamSampler:
-    """Samples RSS of this process and all its children in a background thread."""
+    """Samples the memory of this process and all its children in a background thread.
 
-    def __init__(self, interval: float = 0.05, exclude: Optional[set] = None) -> None:
+    ``peak_mb`` sums the RSS, which counts a page shared by several processes once per
+    process. ``peak_pss_mb`` sums the PSS, which divides it among them, so its total is the
+    memory really used. PSS exists on Linux only (0 elsewhere) and is slower to read, so it
+    is sampled less often.
+    """
+
+    def __init__(self, interval: float = 0.05, pss_interval: float = 0.5, exclude: Optional[set] = None) -> None:
         self.interval = interval
+        self.pss_interval = pss_interval
         self.exclude = exclude or set()
         self.peak_mb = 0.0
+        self.peak_pss_mb = 0.0
+        self._last_pss = 0.0
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._me = psutil.Process()
 
-    def _sample(self) -> float:
+    def _sum(self, read: Callable[[psutil.Process], int]) -> float:
         total = 0
         procs = [self._me]
         try:
@@ -117,25 +126,32 @@ class PeakRamSampler:
             if p.pid in self.exclude:
                 continue
             try:
-                total += p.memory_info().rss
+                total += read(p)
             except psutil.Error:
                 continue
         return total / (1024 * 1024)
 
+    def _sample(self) -> None:
+        self.peak_mb = max(self.peak_mb, self._sum(lambda p: p.memory_info().rss))
+        if psutil.LINUX and time.perf_counter() - self._last_pss >= self.pss_interval:
+            self.peak_pss_mb = max(self.peak_pss_mb, self._sum(lambda p: p.memory_full_info().pss))
+            self._last_pss = time.perf_counter()
+
     def _run(self) -> None:
         while not self._stop.is_set():
-            self.peak_mb = max(self.peak_mb, self._sample())
+            self._sample()
             self._stop.wait(self.interval)
 
     def __enter__(self) -> "PeakRamSampler":
-        self.peak_mb = self._sample()
+        self._sample()
         self._thread.start()
         return self
 
     def __exit__(self, *exc: Any) -> None:
         self._stop.set()
         self._thread.join()
-        self.peak_mb = max(self.peak_mb, self._sample())
+        self._last_pss = 0.0  # the results are complete now: always read both once more
+        self._sample()
 
 
 @dataclass
@@ -152,6 +168,7 @@ class Row:
     identical: str = "ref."
     notes: str = ""
     spread: str = ""
+    peak_pss_mb: float = 0.0
 
 
 def doc_signature(doc: Any) -> tuple:
@@ -186,7 +203,7 @@ def aggregate(rows: List[Row]) -> Row:
         statistics.median(r.latency_ms for r in rows), max(r.peak_ram_mb for r in rows),
         statistics.median(r.cpu_pct for r in rows), last.bypass,
         "yes" if all(r.identical in ("yes", "ref.") for r in rows) and last.identical != "ref." else last.identical,
-        last.notes, spread=f"{min(tps):,.0f}–{max(tps):,.0f}",
+        last.notes, spread=f"{min(tps):,.0f}–{max(tps):,.0f}", peak_pss_mb=max(r.peak_pss_mb for r in rows),
     )
 
 
@@ -206,7 +223,7 @@ def measure(scenario: str, runner: str, texts: List[str], fn: Callable[[], Any],
     cpu = psutil.cpu_percent(interval=None)
     assert len(out) == len(texts), f"{runner}: wrong result count"
     row = Row(scenario, runner, len(texts), elapsed, len(texts) / elapsed, 1000 * elapsed / len(texts),
-              ram.peak_mb, cpu, "n/a")
+              ram.peak_mb, cpu, "n/a", peak_pss_mb=ram.peak_pss_mb)
     return row, out
 
 
@@ -276,11 +293,11 @@ def to_markdown(rows: List[Row]) -> str:
                  else f"Scenario: {scenario} ({sub[0].n_docs} documents)")
         lines.append(f"\n### {title}\n")
         lines.append("| Runner | Total time (s) | Throughput (doc/s) | Min–max (doc/s) | Avg latency (ms/doc) "
-                     "| Peak RAM (MB) | CPU % | Bypass | Identical output | Notes |")
-        lines.append("|---|---:|---:|---:|---:|---:|---:|:---:|:---:|---|")
+                     "| Peak RSS (MB) | Peak PSS (MB) | CPU % | Bypass | Identical output | Notes |")
+        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|:---:|:---:|---|")
         for r in sub:
             lines.append(f"| {r.runner} | {r.seconds:.3f} | {r.throughput:,.0f} | {r.spread or '-'} | "
-                         f"{r.latency_ms:.3f} | {r.peak_ram_mb:,.0f} | {r.cpu_pct:.0f} | {r.bypass} | "
+                         f"{r.latency_ms:.3f} | {r.peak_ram_mb:,.0f} | {f'{r.peak_pss_mb:,.0f}' if r.peak_pss_mb else '-'} | {r.cpu_pct:.0f} | {r.bypass} | "
                          f"{r.identical} | {r.notes} |")
     return "\n".join(lines)
 
@@ -421,6 +438,8 @@ def main(argv: Optional[List[str]] = None) -> int:
               f"shape (fixed seeds); tables show the median and the min–max throughput\n"
               f"- The engines keep their pool and SQLite history across repetitions and scenarios, as in real use: "
               f"autotune explores worker counts in the first large runs\n"
+              f"- Peak memory = this process and its children: RSS counts a page shared by several processes once "
+              f"per process, PSS divides it among them, so PSS is the memory really used\n"
               f"- CPU % = average system-wide utilization (100% = all cores) during the measurement\n"
               f"- Identical output = same tokens, POS, tags, lemmas, dependencies, morphology, entities, sentences "
               f"and `doc.tensor` (atol 1e-5), or the same extractor result, as native spaCy\n")

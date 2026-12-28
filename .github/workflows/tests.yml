@@ -31,12 +31,22 @@ jobs:
         run: python -m pytest -q -o faulthandler_timeout=120
 
   test-with-model:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python-version: ["3.10", "3.12", "3.13"]
+        include:
+          - os: macos-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.12"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
           cache: pip
       - name: Install package and Italian model
         run: |
@@ -46,4 +56,5 @@ jobs:
       - name: Run tests (including real-model output checks)
         run: python -m pytest -q -o faulthandler_timeout=120
       - name: Quick benchmark smoke run
+        if: runner.os == 'Linux' && matrix.python-version == '3.12'
         run: python benchmarks/run_benchmarks.py --scenarios small,medium --repeats 1 --small-repeats 3

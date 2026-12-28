@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import warnings
+from pathlib import Path
 
 import pytest
 import spacy
 from spacy.language import Language
 
+import neural_engine
 from neural_engine import NeuralEngine, ProjectionWarning
 from neural_engine.adapter import SpacyAdapter
 
@@ -147,5 +150,6 @@ if __name__ == "__main__":
 def test_custom_component_state_is_warned_about_and_caught_by_verify(tmp_path):
     script = tmp_path / "custom_component.py"
     script.write_text(CUSTOM_COMPONENT_SCRIPT, encoding="utf-8")
-    done = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=120)
+    env = {**os.environ, "PYTHONPATH": str(Path(neural_engine.__file__).parents[1])}
+    done = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=120, env=env)
     assert done.returncode == 0 and "OK" in done.stdout, done.stderr[-2000:]
