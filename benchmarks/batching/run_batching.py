@@ -1,6 +1,8 @@
 """Chunks by count or by length, inside the engine (see PROTOCOL.md).
 
-    python run_batching.py DATA_DIR WORKLOAD OUT.json
+    python run_batching.py DATA_DIR WORKLOAD OUT.json [ROUND]
+
+Round 1 compares ``budget`` with the engine's code, round 2 compares ``capped`` on other texts.
 """
 
 import json
@@ -21,7 +23,7 @@ import neural_engine.engine as engine_module  # noqa: E402
 from neural_engine import NeuralEngine, __version__  # noqa: E402
 from neural_engine.input_manager import InputManager  # noqa: E402
 
-ARMS = ("count_a", "budget", "count_b")
+CANDIDATE = {1: "budget", 2: "capped"}
 ROUNDS = 10
 WORKERS = 4
 TARGET_CHARS, TASKS_PER_WORKER, MAX_DOCS = 40_000, 8, 2_000
@@ -32,27 +34,31 @@ def timed_annotations(doc):
     return c.annotations(doc), os.getpid(), time.perf_counter()
 
 
-def varied(data, lang, n=800):
-    rng = random.Random(0)
-    words = " ".join(c.load_articles(data, lang)).split()
-    out, pos = [], 0
+def varied(data, lang, number, n=800):
+    """Stretches of consecutive words (characters for Chinese) with log-normal lengths."""
+    rng = random.Random(number - 1)
+    joined = " ".join(c.load_articles(data, lang))
+    words, sep, unit = (list(joined), "", 5 / 3) if lang == "zh" else (joined.split(), " ", 1)
+    out, pos = [], (number - 1) * 400_000  # round 1 used fewer than 250,000 words
     for _ in range(n):
-        k = max(8, min(int(math.exp(rng.gauss(math.log(120), 1.0))), 2000))
-        out.append(" ".join(words[pos : pos + k]))
+        k = int(unit * max(8, min(int(math.exp(rng.gauss(math.log(120), 1.0))), 2000)))
+        out.append(sep.join(words[pos : pos + k]))
         pos += k
+    assert pos < len(words)
     return out
 
 
-def workload(data, name):
+def workload(data, name, number=1):
     lang, kind = name.split("-")
-    rows = c.shuffled_rows(data, lang, seed=3)
+    rows = c.shuffled_rows(data, lang, seed=3)[(number - 1) * 800 :]
     if kind == "even":
         texts = [r[0] for r in rows[: 400 if lang == "zh" else 800]]
     elif kind == "varied":
-        texts = varied(data, lang)
+        texts = varied(data, lang, number)
     else:
         questions = list(dict.fromkeys(q for r in rows[:400] for q in r[1]))[:780]
-        texts = questions + random.Random(0).sample(c.load_articles(data, lang), 20)
+        articles = random.Random(0).sample(c.load_articles(data, lang), 40)
+        texts = questions + (random.Random(0).sample(c.load_articles(data, lang), 20) if number == 1 else articles[20:])
         random.Random(1).shuffle(texts)
     assert len(set(texts)) == len(texts)
     return lang, texts
@@ -72,14 +78,15 @@ class Chunker(InputManager):
 
     @staticmethod
     def make_chunks(items, batch_size):
-        if Chunker.arm != "budget":
+        if Chunker.arm not in CANDIDATE.values():
             Chunker.chunks = InputManager.make_chunks(items, batch_size)
             return Chunker.chunks
         size = Chunker.lengths
         budget = min(TARGET_CHARS, math.ceil(sum(size[i] for i in items) / (WORKERS * TASKS_PER_WORKER)))
+        limit, max_docs = (budget, MAX_DOCS) if Chunker.arm == "budget" else (2 * budget, batch_size)
         out, current, total = [], [], 0
         for i in items:
-            if current and (total + size[i] > budget or len(current) >= MAX_DOCS):
+            if current and (total + size[i] > limit or len(current) >= max_docs):
                 out.append(current)
                 current, total = [], 0
             current.append(i)
@@ -104,20 +111,21 @@ def p95(values):
     return sorted(values)[math.ceil(0.95 * len(values)) - 1]
 
 
-def main(data, name, out_path):
-    lang, texts = workload(data, name)
+def main(data, name, out_path, number=1):
+    arms = ("count_a", CANDIDATE[number], "count_b")
+    lang, texts = workload(data, name, number)
     nlp = spacy.load(c.MODELS[lang])
     engine_module.InputManager = Chunker
     opts = {"auto_profile": False, "smart_cache": False, "n_workers": WORKERS, "bypass_policy": "never"}
     lengths = sorted(map(len, texts))
     res = {"workload": name, "engine": __version__, "documents": len(texts), "characters": sum(lengths),
            "median_length": statistics.median(lengths), "max_length": lengths[-1],
-           "different_documents": {}, "tasks": {}, "sec": {a: [] for a in ARMS},
-           "p95_task_sec": {a: [] for a in ARMS}, "idle": {a: [] for a in ARMS}}
+           "different_documents": {}, "tasks": {}, "sec": {a: [] for a in arms},
+           "p95_task_sec": {a: [] for a in arms}, "idle": {a: [] for a in arms}}
 
     native = list(nlp.pipe(texts))
     with NeuralEngine(nlp, **opts) as engine:
-        for arm in ARMS[:2]:
+        for arm in arms[:2]:
             Chunker.arm = arm
             res["different_documents"][arm] = c.compare_docs(engine.process(texts), native)
     del native
@@ -126,7 +134,7 @@ def main(data, name, out_path):
         engine.warmup()
         engine.process(texts[:100])
         for r in range(ROUNDS):
-            for arm in ARMS[r % 3 :] + ARMS[: r % 3]:
+            for arm in arms[r % 3 :] + arms[: r % 3]:
                 Chunker.arm = arm
                 t0 = time.perf_counter()
                 out = engine.process(texts)
@@ -141,4 +149,4 @@ def main(data, name, out_path):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]), sys.argv[2], sys.argv[3])
+    main(Path(sys.argv[1]), sys.argv[2], sys.argv[3], *map(int, sys.argv[4:]))

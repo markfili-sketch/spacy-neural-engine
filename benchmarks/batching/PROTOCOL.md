@@ -59,3 +59,25 @@ A second script, `bench_single_process.py`, asks whether grouping matters to spa
 workers. It is the script proposed with this experiment, with three corrections: repeated arms are kept
 apart (they were merged, so the noise was always zero), batch times are recorded, and every document is
 compared, not 50.
+
+---
+
+# Round 2 (written and pushed after round 1, before its own results)
+
+**Round 1 outcome: `budget` is not adopted.** It passed on both varied workloads (+11.6%, +11.2%) and
+on en-extreme (+66.4%), but regressed on en-even (-4.2%), and the rule allows no regression.
+
+**Why it regressed.** Cutting at 1/32 of the total gives 33 or 34 tasks of nearly equal size, so the
+last one is left over while three workers wait. A small model of the pool (task time proportional to
+characters, two tasks queued per worker) reproduces round 1 and shows a simpler rule without this problem.
+
+**New candidate, `capped`.** Keep the current number of documents per task, and also close a task
+before its characters exceed **twice** the average load per task, `2 x min(40,000, total / 32)`. On
+even texts nothing changes; only unusually heavy tasks are split. The factor 2 was chosen among 1, 1.5,
+2 and 3 with the model on the round 1 texts, so round 1 cannot be its test.
+
+**Test on new texts.** Same measurements and same decision rule, `capped` in place of `budget`.
+Eight workloads: en-even, it-even, zh-even, en-varied, it-varied, zh-varied, en-extreme, it-extreme.
+All texts differ from round 1 (other paragraphs, other stretches of the articles, other articles).
+zh-varied cuts the joined CMRC paragraphs by characters (median 200, sigma 1, 13 to 3,300).
+Expected: no difference on the even workloads, about 20% on the varied ones, about 70% on the extreme ones.
