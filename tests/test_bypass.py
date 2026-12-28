@@ -19,6 +19,15 @@ def test_cold_start_small_workload_bypasses():
     assert not bm.decide(1000, BYPASS_MIN_CHARS * 4, pool_warm=False).bypass
 
 
+def test_few_very_long_documents_start_the_pool():
+    decide = BypassManager().decide
+    decision = decide(20, 400_000, pool_warm=False, longest=30_000)
+    assert not decision.bypass and "very long" in decision.reason
+    assert decide(20, 399_999, pool_warm=False, longest=30_000).bypass  # start-up would cost more
+    assert decide(20, 400_000, pool_warm=False, longest=100_001).bypass  # one text holds the others up
+    assert decide(20, 400_000, pool_warm=False, longest=30_000, max_workers=1).bypass
+
+
 def test_warm_pool_disables_small_workload_bypass():
     decision = BypassManager().decide(10, 100, pool_warm=True)
     assert not decision.bypass and "warm" in decision.reason

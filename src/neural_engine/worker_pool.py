@@ -44,7 +44,18 @@ class WorkerCrashedError(WorkerError):
 
 
 class WorkerHungError(WorkerCrashedError):
-    """A worker stayed alive but returned nothing for ``task_timeout`` seconds; it was killed."""
+    """A worker stayed alive but returned nothing for ``task_timeout`` seconds; it was killed.
+
+    Attributes:
+        task_id: Position of the chunk it was working on, in the call to ``map_chunks``.
+        documents: Positions, in the list given to ``process()``, of the documents of that task:
+            one of them is probably the cause. Set by the engine.
+    """
+
+    def __init__(self, message: str, task_id: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.task_id = task_id
+        self.documents: List[int] = []
 
 
 class ModelMismatchError(WorkerError):
@@ -374,7 +385,11 @@ class PersistentWorkerPool:
                 worker = by_sentinel.get(obj)
                 if worker is not None and (worker.inflight or not worker.ready):
                     raise self._crash(worker, "process exited")
-            self._check_hung()
+            try:
+                self._check_hung()
+            except WorkerHungError as exc:  # report the position of the chunk, not the internal id
+                exc.task_id = order.index(exc.task_id) if exc.task_id in expected else None
+                raise
 
             # 3. yield every result that is now in order
             while next_pos < len(order) and order[next_pos] in results:
@@ -402,7 +417,8 @@ class PersistentWorkerPool:
                 worker.process.kill()
                 worker.process.join(1.0)
                 raise WorkerHungError(
-                    f"worker pid={pid} made no progress for {self.task_timeout:.0f}s (task_timeout) and was killed"
+                    f"worker pid={pid} made no progress for {self.task_timeout:.0f}s (task_timeout) and was killed",
+                    min(worker.inflight),  # tasks are served in order: the first is the one running
                 )
 
     def _crash(self, worker: _Worker, reason: str) -> WorkerCrashedError:

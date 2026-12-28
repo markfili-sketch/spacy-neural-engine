@@ -102,6 +102,27 @@ def test_engine_recovers_from_a_hung_worker(nlp):
         NeuralEngine(nlp, auto_profile=False, task_timeout=0)
 
 
+def test_hung_worker_can_raise_instead_of_running_in_the_main_process(nlp, monkeypatch):
+    hang = "Questo testo fa HANG nel worker"
+    texts = make_texts(40) + [hang] + make_texts(40, start=100) + [hang]
+    with NeuralEngine(
+        nlp, auto_profile=False, n_workers=2, bypass_policy="never", extractor=hanging_extractor,
+        task_timeout=2.0, on_hung_worker="raise",
+    ) as eng:
+        monkeypatch.setattr(eng.adapter, "run_native", lambda *a, **k: pytest.fail("ran in the main process"))
+        for _ in range(3):  # it never gives up on the pool, which would mean native spaCy
+            with pytest.raises(WorkerHungError) as caught:
+                eng.process(texts)
+            suspects = caught.value.documents
+            assert {40, 81} <= set(suspects) and len(suspects) <= 10
+        good = [text for i, text in enumerate(texts) if i not in suspects]
+        out = eng.process(good)
+        assert eng.last_metrics.cache_hits > 0 and eng.health == "green"
+        assert out == [len(d) for d in nlp.pipe(good)]
+    with pytest.raises(ValueError, match="on_hung_worker"):
+        NeuralEngine(nlp, auto_profile=False, on_hung_worker="ignore")
+
+
 # ------------------------------------------------------------------ strict verification
 def test_strict_verify_reruns_pool_results(nlp, monkeypatch):
     texts = make_texts(40)

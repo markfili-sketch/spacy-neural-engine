@@ -25,7 +25,7 @@ from .memory_manager import CacheEntry, MemoryManager
 from .profiler import ENGINE_VERSION, HardwareProfile, ResourceProfiler, pipeline_signature
 from .scheduler import MEASURED_MEMORY_MARGIN, VALID_MODES, ExecutionPlan, IntelligentScheduler
 from .verification import DEFAULT_VERIFY_FRACTION, VerifyReport, compare, sample_positions
-from .worker_pool import ModelMismatchError, PersistentWorkerPool, WorkerError
+from .worker_pool import ModelMismatchError, PersistentWorkerPool, WorkerError, WorkerHungError
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +35,7 @@ AUTOTUNE_MIN_DOCS = 200
 RSS_SAMPLE_INTERVAL = 0.25
 #: Default watchdog: seconds a busy worker may go without returning a result.
 DEFAULT_TASK_TIMEOUT = 300.0
+HUNG_WORKER_POLICIES = ("native", "raise")
 HEALTH_STATES = ("green", "yellow", "red")
 
 
@@ -152,7 +153,14 @@ class NeuralEngine:
             disabled (health red).
         task_timeout: Watchdog for workers that stay alive but stop answering: a
             worker that has work and returns nothing for this many seconds is killed
-            and its unfinished documents are re-run natively. ``None`` disables it.
+            and ``on_hung_worker`` applies. ``None`` disables it.
+        on_hung_worker: ``"native"`` (default) re-runs the unfinished documents in the
+            main process, which can hang too if a text is the cause. ``"raise"`` raises
+            :class:`WorkerHungError` instead: its ``documents`` are the positions of the
+            suspect texts, and the results already received stay in the Smart Cache, so
+            the call can be repeated without those texts. Together with
+            ``bypass_policy="never"`` no text runs in the main process, except the
+            samples of a verification.
     """
 
     def __init__(
@@ -174,6 +182,7 @@ class NeuralEngine:
         verify_fraction: float = DEFAULT_VERIFY_FRACTION,
         strict_verify: bool = False,
         task_timeout: Optional[float] = DEFAULT_TASK_TIMEOUT,
+        on_hung_worker: str = "native",
     ) -> None:
         if mode not in VALID_MODES:
             raise ValueError(f"mode must be one of {VALID_MODES}, got {mode!r}")
@@ -183,6 +192,8 @@ class NeuralEngine:
             raise ValueError("verify_fraction must be in (0, 1]")
         if task_timeout is not None and task_timeout <= 0:
             raise ValueError("task_timeout must be positive or None")
+        if on_hung_worker not in HUNG_WORKER_POLICIES:
+            raise ValueError(f"on_hung_worker must be one of {HUNG_WORKER_POLICIES}, got {on_hung_worker!r}")
 
         self.nlp = nlp
         self.mode = mode
@@ -190,6 +201,7 @@ class NeuralEngine:
         self.smart_cache = smart_cache
         self.auto_profile = auto_profile
         self.bypass_policy = bypass_policy
+        self.on_hung_worker = on_hung_worker
         self.last_metrics: Optional[RunMetrics] = None
         self._closed = False
         self._pool_failures = 0
@@ -348,7 +360,9 @@ class NeuralEngine:
         Raises:
             RuntimeError: If the engine is closed.
             TypeError: If a document is not a string.
-        Worker failures (crash, initialization error) never lose documents: the
+            WorkerHungError: If a worker hangs and ``on_hung_worker="raise"``.
+
+        Other worker failures (crash, initialization error) never lose documents: the
         unfinished chunks are re-run natively and ``last_metrics.fallback_reason``
         is set. Exceptions raised by the extractor itself propagate.
         """
@@ -391,8 +405,9 @@ class NeuralEngine:
         metrics.processed_count = len(missing)
 
         # 2. Bypass decision
-        missing_chars = sum(len(prepared.unique_texts[i]) for i in missing)
-        decision = self._decide_bypass(len(missing), missing_chars)
+        lengths = [len(prepared.unique_texts[i]) for i in missing]
+        missing_chars = sum(lengths)
+        decision = self._decide_bypass(len(missing), missing_chars, max(lengths, default=0))
         metrics.used_bypass = decision.bypass
         metrics.bypass_reason = decision.reason
 
@@ -447,6 +462,14 @@ class NeuralEngine:
                             last_sample = time.perf_counter()
                     metrics.worker_rss_mb = self._measure_workers()
                 except WorkerError as exc:
+                    if isinstance(exc, WorkerHungError) and self.on_hung_worker == "raise":
+                        # not a pool failure: disabling the pool would send the text to this process
+                        self.pool.close(timeout=2.0, force=True)
+                        self._cache_results(prepared, fresh)
+                        if exc.task_id is not None:
+                            suspects = set(chunks[exc.task_id])
+                            exc.documents = [pos for pos, u in enumerate(prepared.inverse) if u in suspects]
+                        raise
                     self._pool_failures += 1
                     self.pool.close(timeout=2.0, force=True)
                     left = [i for c in chunks[done:] for i in c]
@@ -463,10 +486,7 @@ class NeuralEngine:
                 if self.strict_verify and metrics.verify.mismatches:
                     self._rerun_after_mismatch(prepared, from_pool, fresh, metrics)
 
-            if self.smart_cache:
-                for i, value in fresh.items():
-                    entry = self.adapter.encode_doc(value) if self.extractor is None else self.adapter.encode_value(value)
-                    self.memory.cache.put(self._cache_key(prepared.unique_hashes[i]), entry)
+            self._cache_results(prepared, fresh)
 
         # 3. Re-map to the original order (each duplicate gets its own Doc)
         results: List[Any] = []
@@ -499,6 +519,13 @@ class NeuralEngine:
     @property
     def _workload(self) -> str:
         return "doc" if self.extractor is None else "extractor"
+
+    def _cache_results(self, prepared: Any, fresh: dict[int, Any]) -> None:
+        if not self.smart_cache:
+            return
+        for i, value in fresh.items():
+            entry = self.adapter.encode_doc(value) if self.extractor is None else self.adapter.encode_value(value)
+            self.memory.cache.put(self._cache_key(prepared.unique_hashes[i]), entry)
 
     def _measure_workers(self) -> float:
         """Measures the largest worker RSS, stores it and refits the RAM limits."""
@@ -588,11 +615,12 @@ class NeuralEngine:
     def _cache_key(self, text_hash: str) -> tuple[str, str, str]:
         return (text_hash, self.pipeline_signature, self.extractor_id)
 
-    def _decide_bypass(self, n_docs: int, total_chars: int) -> BypassDecision:
+    def _decide_bypass(self, n_docs: int, total_chars: int, longest: int) -> BypassDecision:
         if n_docs and self._extractor_picklable and not self.pool_enabled:
             return BypassDecision(True, "worker pool disabled after repeated failures")
         return self.bypass.decide(
-            n_docs, total_chars, self.pool.is_warm, self._extractor_picklable, max_workers=self._max_workers()
+            n_docs, total_chars, self.pool.is_warm, self._extractor_picklable, max_workers=self._max_workers(),
+            longest=longest,
         )
 
     def _record(self, metrics: RunMetrics) -> None:
