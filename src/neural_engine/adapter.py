@@ -9,7 +9,7 @@ import zlib
 import tempfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy
 import spacy
@@ -25,6 +25,12 @@ logger = logging.getLogger(__name__)
 DOC_CACHE_TOKEN_THRESHOLD = 2_000
 #: Rough in-memory cost of one token (TokenC + arrays) used for cache accounting.
 _BYTES_PER_TOKEN = 160
+#: First guess of a worker's RAM: this many MB before the model, plus a factor per MB on disk.
+#: Static vectors are one array (same size in RAM), strings and vector keys become hash tables of
+#: small objects. Fitted on seven models, then checked on two others: ``benchmarks/worker_memory.py``.
+WORKER_BASE_MB = 130.0
+WORKER_MEMORY_FACTORS = {"vectors": 1.0, "strings": 12.0, "weights": 2.5, "other": 5.0}
+_STRING_FILES = ("strings.json", "key2row")
 
 
 @dataclass
@@ -236,25 +242,36 @@ class SpacyAdapter:
         logger.info("Workers will load pipeline serialized at %s", model_dir)
         return self._source
 
+    def model_size_mb(self) -> Dict[str, float]:
+        """MB on disk of the pipeline the workers load, by :data:`WORKER_MEMORY_FACTORS` group."""
+        source = self.resolve_model_source()
+        sizes = dict.fromkeys(WORKER_MEMORY_FACTORS, 0.0)
+        try:
+            path = Path(source.location) if source.kind == "path" else Path(spacy.util.get_package_path(source.location))
+            files = [f for f in path.rglob("*") if f.is_file()]
+        except Exception as exc:  # noqa: BLE001 - an estimate must not stop the engine
+            logger.debug("Model size unknown for %s: %s", source.location, exc)
+            return sizes
+        for file in files:
+            if file.parent.name == "vocab" and file.name == "vectors":
+                group = "vectors"
+            elif file.parent.name == "vocab" and file.name in _STRING_FILES:
+                group = "strings"
+            else:
+                group = "weights" if file.name == "model" else "other"
+            sizes[group] += file.stat().st_size / (1024 * 1024)
+        return sizes
+
     def estimate_worker_memory_mb(self) -> float:
         """Estimates the RSS of one worker (interpreter + spaCy + model).
+
+        Used only until a worker has been measured on this machine.
 
         Returns:
             Estimated memory in MB.
         """
-        source = self.resolve_model_source()
-        path: Optional[Path] = None
-        if source.kind == "path":
-            path = Path(source.location)
-        else:
-            try:
-                path = Path(spacy.util.get_package_path(source.location))
-            except Exception:  # noqa: BLE001
-                path = None
-        size_mb = 0.0
-        if path is not None and path.exists():
-            size_mb = sum(f.stat().st_size for f in path.rglob("*") if f.is_file()) / (1024 * 1024)
-        return 150.0 + 2.5 * size_mb
+        sizes = self.model_size_mb()
+        return WORKER_BASE_MB + sum(WORKER_MEMORY_FACTORS[group] * mb for group, mb in sizes.items())
 
     def cleanup(self) -> None:
         """Removes the temporary model directory, if one was created."""
