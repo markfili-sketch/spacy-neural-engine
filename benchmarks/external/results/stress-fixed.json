@@ -1,0 +1,152 @@
+{
+ "long_articles_en": {
+  "not_repeated": true
+ },
+ "long_articles_it": {
+  "not_repeated": true
+ },
+ "long_articles_extractor": {
+  "not_repeated": true
+ },
+ "long_articles_native": {
+  "not_repeated": true
+ },
+ "60_long_articles_np4": {
+  "not_repeated": true
+ },
+ "60_long_articles_extractor": {
+  "not_repeated": true
+ },
+ "plain": {
+  "documents": 300,
+  "engine_sec": 4.5,
+  "workers": 3,
+  "batch": 13,
+  "bypass": false,
+  "fallback": "",
+  "health": "green",
+  "verify_checked": 15,
+  "verify_mismatches": 0,
+  "native_sec": 3.7,
+  "different": {
+   "docs": 0
+  }
+ },
+ "60_long_articles_doc": {
+  "documents": 60,
+  "engine_sec": 41.7,
+  "workers": 3,
+  "batch": 4,
+  "bypass": false,
+  "fallback": "",
+  "health": "green",
+  "verify_checked": 8,
+  "verify_mismatches": 0
+ },
+ "tokenizer_special_case": {
+  "documents": 300,
+  "engine_sec": 5.5,
+  "workers": 3,
+  "batch": 13,
+  "bypass": false,
+  "fallback": "",
+  "health": "green",
+  "verify_checked": 15,
+  "verify_mismatches": 0,
+  "native_sec": 4.2,
+  "different": {
+   "docs": 0
+  }
+ },
+ "tokenizer_infixes": {
+  "documents": 300,
+  "engine_sec": 5.4,
+  "workers": 3,
+  "batch": 13,
+  "bypass": false,
+  "fallback": "",
+  "health": "green",
+  "verify_checked": 15,
+  "verify_mismatches": 0,
+  "native_sec": 4.7,
+  "different": {
+   "docs": 0
+  },
+  "infixes_removed": 1
+ },
+ "entity_ruler": {
+  "documents": 300,
+  "engine_sec": 4.0,
+  "workers": 3,
+  "batch": 13,
+  "bypass": false,
+  "fallback": "",
+  "health": "green",
+  "verify_checked": 15,
+  "verify_mismatches": 0,
+  "native_sec": 5.9,
+  "different": {
+   "docs": 0
+  }
+ },
+ "span_ruler": {
+  "documents": 300,
+  "engine_sec": 4.0,
+  "workers": 3,
+  "batch": 13,
+  "bypass": false,
+  "fallback": "",
+  "health": "green",
+  "verify_checked": 15,
+  "verify_mismatches": 0,
+  "native_sec": 5.3,
+  "different": {
+   "docs": 0
+  }
+ },
+ "custom_component": {
+  "documents": 300,
+  "engine_sec": 5.3,
+  "workers": 3,
+  "batch": 13,
+  "bypass": false,
+  "fallback": "worker initialization failed: ValueError: [E002] Can't find factory for 'count_long' for language English (en). This usually happens when spaCy calls `nlp.create_pipe` with a custom component name that's not registered on the current language class. If you're using a custom component, make sure you've added the decorator `@Language.component` (for function components) or `@Language.factory` (for class components).\n\nAvailable factories: merge_noun_chunks, merge_entities, merge_subtokens, ja.morphologizer, attribute_ruler, entity_linker, entity_ruler, lemmatizer, textcat, token_splitter, doc_cleaner, tok2vec, senter, morphologizer, spancat, spancat_singlelabel, future_entity_ruler, span_ruler, trainable_lemmatizer, textcat_multilabel, span_finder, ner, beam_ner, parser, beam_parser, tagger, nn_labeller, sentencizer, en.lemmatizer",
+  "health": "yellow",
+  "verify_checked": 0,
+  "verify_mismatches": 0,
+  "native_sec": 3.3,
+  "different": {
+   "docs": 0
+  }
+ },
+ "odd_strings": {
+  "documents": 100,
+  "engine_sec": 5.6,
+  "workers": 3,
+  "batch": 5,
+  "bypass": false,
+  "fallback": "",
+  "health": "green",
+  "verify_checked": 8,
+  "verify_mismatches": 0,
+  "native_sec": 2.5,
+  "different": {
+   "docs": 0
+  }
+ },
+ "zh_user_dictionary": {
+  "documents": 200,
+  "engine_sec": 10.4,
+  "workers": 3,
+  "batch": 9,
+  "bypass": false,
+  "fallback": "",
+  "health": "green",
+  "verify_checked": 10,
+  "verify_mismatches": 0,
+  "native_sec": 5.7,
+  "different": {
+   "docs": 0
+  }
+ }
+}
