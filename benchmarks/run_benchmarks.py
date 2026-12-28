@@ -101,7 +101,7 @@ class PeakRamSampler:
     ``peak_mb`` sums the RSS, which counts a page shared by several processes once per
     process. ``peak_pss_mb`` sums the PSS, which divides it among them, so its total is the
     memory really used. PSS exists on Linux only (0 elsewhere) and is slower to read, so it
-    is sampled less often.
+    is sampled less often; it is not reported for calls too short to be sampled while they run.
     """
 
     def __init__(self, interval: float = 0.05, pss_interval: float = 0.5, exclude: Optional[set] = None) -> None:
@@ -111,6 +111,7 @@ class PeakRamSampler:
         self.peak_mb = 0.0
         self.peak_pss_mb = 0.0
         self._last_pss = 0.0
+        self._pss_samples = 0
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._me = psutil.Process()
@@ -136,6 +137,7 @@ class PeakRamSampler:
         if psutil.LINUX and time.perf_counter() - self._last_pss >= self.pss_interval:
             self.peak_pss_mb = max(self.peak_pss_mb, self._sum(lambda p: p.memory_full_info().pss))
             self._last_pss = time.perf_counter()
+            self._pss_samples += 1
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -152,6 +154,8 @@ class PeakRamSampler:
         self._thread.join()
         self._last_pss = 0.0  # the results are complete now: always read both once more
         self._sample()
+        if self._pss_samples < 4:  # start, end and at most one in between
+            self.peak_pss_mb = 0.0
 
 
 @dataclass
@@ -351,10 +355,12 @@ def run_model(model: str, args: argparse.Namespace) -> str:
                 texts = SCENARIOS[scenario](seed + 1 + 100 * rep)
                 print(f"-> {name} / {scenario} / repeat {rep + 1}/{args.repeats}: {len(texts)} documents, "
                       f"{len(set(texts))} unique", flush=True)
-                pools = {label: set(e.pool.worker_pids()) for label, e in engines.items()}
-                all_pool_pids = set().union(*pools.values())
 
-                row, out = measure(scenario, "native spaCy", texts, lambda: list(nlp.pipe(texts)), all_pool_pids)
+                def other_pools(tested: Optional[NeuralEngine] = None) -> set:
+                    """Workers of the engines not under test (read just before each run: pools are resized)."""
+                    return {pid for e in engines.values() if e is not tested for pid in e.pool.worker_pids()}
+
+                row, out = measure(scenario, "native spaCy", texts, lambda: list(nlp.pipe(texts)), other_pools())
                 ref_sigs = [doc_signature(d) for d in out]
                 ref_tensors = [d.tensor for d in out]
                 ref_ext = [extract_entities_lemmas(d) for d in out]
@@ -362,7 +368,7 @@ def run_model(model: str, args: argparse.Namespace) -> str:
                 per_runner.setdefault(row.runner, []).append(row)
 
                 row, out = measure(scenario, f"spaCy n_process={args.n_process}", texts,
-                                   lambda: list(nlp.pipe(texts, n_process=args.n_process)), all_pool_pids)
+                                   lambda: list(nlp.pipe(texts, n_process=args.n_process)), other_pools())
                 row.identical = "yes" if same_docs(out, ref_sigs, ref_tensors) else "NO"
                 del out
                 per_runner.setdefault(row.runner, []).append(row)
@@ -376,7 +382,7 @@ def run_model(model: str, args: argparse.Namespace) -> str:
                             return [extract_entities_lemmas(d) for d in nlp.pipe(texts)]
 
                     row, out = measure(scenario, f"native spaCy, extractor, projection={'+'.join(projection)}",
-                                       texts, native_projected, all_pool_pids)
+                                       texts, native_projected, other_pools())
                     row.identical = "yes" if out == ref_ext else "NO"
                     del out
                     per_runner.setdefault(row.runner, []).append(row)
@@ -386,9 +392,7 @@ def run_model(model: str, args: argparse.Namespace) -> str:
                     runs.append(("NeuralEngine (Doc), 2nd pass same input", engines["NeuralEngine (Doc)"]))
                 for label, eng in runs:
                     warm = eng.is_pool_warm
-                    own = next(k for k, v in engines.items() if v is eng)
-                    row, out = measure(scenario, label, texts, lambda: eng.process(texts),
-                                       all_pool_pids - pools[own])
+                    row, out = measure(scenario, label, texts, lambda: eng.process(texts), other_pools(eng))
                     row.bypass, row.notes = engine_notes(eng, warm)
                     if eng.extractor is not None:
                         ok = out == ref_ext
@@ -439,7 +443,7 @@ def main(argv: Optional[List[str]] = None) -> int:
               f"- The engines keep their pool and SQLite history across repetitions and scenarios, as in real use: "
               f"autotune explores worker counts in the first large runs\n"
               f"- Peak memory = this process and its children: RSS counts a page shared by several processes once "
-              f"per process, PSS divides it among them, so PSS is the memory really used\n"
+              f"per process, PSS divides it among them, so PSS is the memory really used (not sampled in calls under about one second)\n"
               f"- CPU % = average system-wide utilization (100% = all cores) during the measurement\n"
               f"- Identical output = same tokens, POS, tags, lemmas, dependencies, morphology, entities, sentences "
               f"and `doc.tensor` (atol 1e-5), or the same extractor result, as native spaCy\n")
