@@ -21,7 +21,7 @@ for path in sorted(folder.glob("??-*.json")):
     idle = {a: st.median(d["idle"][a]) for a in ("count_a", new)}
     proposed = p95[new] <= 0.9 * p95["count_a"] and gain >= -0.03
     different = sum(v["docs"] for v in d["different_documents"].values())
-    print(f"| {d['workload']} | {count:.2f} | {med['budget']:.2f} | {gain:+.1%} | {noise:.1%} | {verdict} | "
+    print(f"| {d['workload']} | {count:.2f} | {med[new]:.2f} | {gain:+.1%} | {noise:.1%} | {verdict} | "
           f"{p95['count_a']:.2f} -> {p95[new]:.2f} ({'pass' if proposed else 'fail'}) | "
           f"{idle['count_a']:.0%} -> {idle[new]:.0%} | {d['tasks']['count_a']} -> {d['tasks'][new]} | {different} |")
     verdicts += ["regress"] if different else []
