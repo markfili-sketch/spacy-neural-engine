@@ -42,6 +42,10 @@ class ExtractorNotPicklableWarning(UserWarning):
     """The extractor cannot be sent to workers; the engine runs it in-process."""
 
 
+class CustomComponentWarning(UserWarning):
+    """The pipeline has custom components, whose code and state the workers cannot be checked for."""
+
+
 @dataclass
 class RunMetrics:
     """Metrics of the last ``process()`` call.
@@ -132,9 +136,11 @@ class NeuralEngine:
             mode's own only if it is over 10% faster. Uses the SQLite history (needs
             ``auto_profile``).
         projection: Run only these components (e.g. ``["ner"]``), in the workers and
-            on the native path. Shared ``tok2vec``/``transformer`` layers they listen
-            to are kept automatically; any other dependency must be listed. Attributes
-            set by excluded components stay empty. ``None`` runs the full pipeline.
+            on the native path. The components they cannot work without are kept
+            automatically (``engine.components`` lists what runs), and a
+            :class:`ProjectionWarning` names those that can still influence the results.
+            Attributes set by excluded components stay empty. ``None`` runs the full
+            pipeline.
         prestart: Start the worker processes in the background as soon as the engine
             is created, so the first large call does not wait for the whole start-up.
         verify_fraction: Share of pool-processed documents re-checked against native
@@ -234,6 +240,15 @@ class NeuralEngine:
             task_timeout=task_timeout,
         )
         self._finalizer = weakref.finalize(self, _shutdown, self.pool, self.adapter)
+        custom = self.adapter.custom_components()
+        if custom and self._pool_usable():
+            warnings.warn(
+                f"custom components {list(custom)}: the workers rebuild them from their configuration, and "
+                "model_fingerprint does not cover their code, nor any state they do not serialize with "
+                "to_bytes/to_disk. Check them once with process(..., verify=True).",
+                CustomComponentWarning,
+                stacklevel=2,
+            )
         if prestart and self._pool_usable():
             self.pool.start()  # non-blocking: workers load the model while the caller goes on
         #: Seconds spent in the constructor (profiling, planning, model-source resolution).

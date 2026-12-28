@@ -179,7 +179,8 @@ def test_autotune_needs_a_clear_gain(db_path, gain, expected):
     sched = SmartScheduler(_hw(physical=4), "balanced", intel, "sig", autotune=True)
     for n, speed in ((2, 300.0), (3, 450.0), (4, 450.0 * gain)):
         _runs(intel, speed, speed * 0.3, speed * 1.01, n_workers=n)  # one disturbed run each
-    assert sched.choose_workers([3, 4], 4)[0] == sched.choose_workers([3, 4], 3)[0] == expected
+    assert sched.choose_workers([3, 4], 3)[0] == expected
+    assert sched.choose_workers([3, 4], 4)[0] == (4 if gain >= 1 else 3)  # no reason to leave the fastest
     assert sched.plan_pool(100.0).n_workers == expected  # a new engine starts there
 
 

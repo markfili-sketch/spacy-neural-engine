@@ -7,6 +7,7 @@ import logging
 import shutil
 import zlib
 import tempfile
+import warnings
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -17,6 +18,7 @@ import srsly
 from spacy.language import Language
 from spacy.tokens import Doc, DocBin
 
+from . import dependencies
 from .memory_manager import CacheEntry, estimate_size
 
 logger = logging.getLogger(__name__)
@@ -31,6 +33,10 @@ _BYTES_PER_TOKEN = 160
 WORKER_BASE_MB = 130.0
 WORKER_MEMORY_FACTORS = {"vectors": 1.0, "strings": 12.0, "weights": 2.5, "other": 5.0}
 _STRING_FILES = ("strings.json", "key2row")
+
+
+class ProjectionWarning(UserWarning):
+    """The projection leaves out components that can change the results of the ones it runs."""
 
 
 @dataclass
@@ -90,8 +96,8 @@ def model_fingerprint(nlp: Language) -> str:
     Covers the tokenizer (rules, special cases, user dictionary) and every component
     (disabled ones included) through ``to_bytes`` without the vocab, so model weights, labels, patterns and lookup tables are all part of it,
     plus the shape and a CRC32 checksum of the static vectors. Different weights,
-    settings or vectors give a different fingerprint (code changes in custom
-    components are not covered). Serialized state is canonicalized, so the order of
+    settings or vectors give a different fingerprint. Of a custom component without
+    ``to_bytes`` only the type name is covered, and its code never is. Serialized state is canonicalized, so the order of
     sets does not matter. Measured cost on the Italian models: about 0.1 s for
     ``*_sm``/``*_md`` and about 0.35 s for ``*_lg`` (500k vectors).
 
@@ -144,10 +150,11 @@ class SpacyAdapter:
     def set_projection(self, projection: Optional[Sequence[str]]) -> Tuple[str, ...]:
         """Restricts execution to the given components (and what they depend on).
 
-        Every component listed must be an active pipe. Shared embedding layers
-        (``tok2vec`` / ``transformer``) that a listed component listens to are
-        kept automatically; other dependencies (e.g. ``attribute_ruler`` needing
-        ``tagger``) must be listed explicitly.
+        Every component listed must be an active pipe. The components it cannot work
+        without are kept automatically: shared embedding layers (``tok2vec`` /
+        ``transformer``) and what :mod:`~neural_engine.dependencies` knows (e.g.
+        ``attribute_ruler`` needs ``tagger``). A :class:`ProjectionWarning` names the
+        excluded components that can still influence the results.
 
         Args:
             projection: Component names to run, or ``None`` for the full pipeline.
@@ -168,14 +175,20 @@ class SpacyAdapter:
         unknown = [name for name in wanted if name not in active]
         if unknown:
             raise ValueError(f"projection names unknown or disabled components {unknown}; active pipes: {active}")
-        keep = set(wanted)
-        for name in active:
-            listeners = getattr(self.nlp.get_pipe(name), "listening_components", None) or []
-            if keep & set(listeners):
-                keep.add(name)
+        keep, notes = dependencies.resolve(self.nlp, wanted)
+        added = [name for name in active if name in keep and name not in wanted]
+        if added:
+            logger.info("Projection %s also runs %s, which it depends on", wanted, added)
+        if notes:
+            warnings.warn(f"projection {wanted}: {'; '.join(notes)}. Add them to the projection to rule "
+                          "this out.", ProjectionWarning, stacklevel=3)
         enabled = tuple(name for name in active if name in keep)
         self.projection_disabled = tuple(name for name in active if name not in keep)
         return enabled
+
+    def custom_components(self) -> Tuple[str, ...]:
+        """Components that will run and are neither spaCy's nor one of its plugins'."""
+        return tuple(name for name in self.active_components if dependencies.is_custom(self.nlp, name))
 
     @property
     def active_components(self) -> Tuple[str, ...]:

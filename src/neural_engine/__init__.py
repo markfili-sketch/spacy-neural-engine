@@ -1,9 +1,9 @@
 """spaCy Neural Engine: adaptive runtime for ``nlp.pipe()``."""
 
 from .profiler import ENGINE_VERSION as __version__
-from .adapter import model_fingerprint
+from .adapter import ProjectionWarning, model_fingerprint
 from .bypass_manager import BypassDecision, BypassManager
-from .engine import ExtractorNotPicklableWarning, NeuralEngine, RunMetrics
+from .engine import CustomComponentWarning, ExtractorNotPicklableWarning, NeuralEngine, RunMetrics
 from .scheduler import IntelligentScheduler
 from .smart_cache import SmartCache
 from .verification import Mismatch, VerifyReport
@@ -16,7 +16,9 @@ __all__ = [
     "BypassDecision",
     "IntelligentScheduler",
     "SmartCache",
+    "CustomComponentWarning",
     "ExtractorNotPicklableWarning",
+    "ProjectionWarning",
     "ExtractorError",
     "WorkerError",
     "WorkerCrashedError",
