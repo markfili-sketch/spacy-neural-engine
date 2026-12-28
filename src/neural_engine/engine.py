@@ -54,7 +54,7 @@ class RunMetrics:
         used_bypass: Whether native ``nlp.pipe()`` was used.
         bypass_reason: Why the bypass decision was taken.
         n_workers: Pool size (0 when bypassed).
-        batch_size: Documents per worker task (0 when bypassed).
+        batch_size: Maximum documents per worker task (0 when bypassed).
         avg_doc_len: Mean characters per unique doc.
         duration_sec: Wall time of the call.
         throughput_dps: ``doc_count / duration_sec``.
@@ -128,7 +128,9 @@ class NeuralEngine:
             ``Doc`` objects are identical to native spaCy. ``False`` saves IPC bandwidth
             when only annotations are needed.
         autotune: Let the scheduler try neighbouring worker counts on large workloads
-            and keep the fastest one, using the SQLite history (needs ``auto_profile``).
+            (three runs each, compared by their median) and keep another one than the
+            mode's own only if it is over 10% faster. Uses the SQLite history (needs
+            ``auto_profile``).
         projection: Run only these components (e.g. ``["ner"]``), in the workers and
             on the native path. Shared ``tok2vec``/``transformer`` layers they listen
             to are kept automatically; any other dependency must be listed. Attributes
@@ -389,7 +391,7 @@ class NeuralEngine:
             else:
                 if len(missing) >= AUTOTUNE_MIN_DOCS:
                     target, why = self.scheduler.choose_workers(
-                        self.plan.candidates, self.pool.n_workers, self._workload
+                        self.plan.candidates, self.pool.n_workers, self._workload, AUTOTUNE_MIN_DOCS
                     )
                     if target != self.pool.n_workers:
                         self.pool.resize(target)
@@ -409,7 +411,8 @@ class NeuralEngine:
                 )
                 metrics.n_workers = self.pool.n_workers
                 metrics.batch_size = batch
-                chunks = InputManager.make_chunks(ordered, batch)
+                max_chars = self.scheduler.max_chunk_chars(missing_chars, self.pool.n_workers)
+                chunks = InputManager.make_chunks(ordered, batch, prepared.unique_texts, max_chars)
                 text_chunks = [[prepared.unique_texts[i] for i in c] for c in chunks]
                 done = 0
                 try:

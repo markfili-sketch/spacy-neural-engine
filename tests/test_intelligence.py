@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 import sqlite3
 
 import pytest
@@ -25,6 +26,12 @@ def _record(**overrides) -> RunRecord:
     )
     base.update(overrides)
     return RunRecord(**base)
+
+
+def _runs(intel: PerformanceIntelligence, *speeds: float, **overrides) -> None:
+    """Records one run per speed (docs/s)."""
+    for dps in speeds:
+        intel.record_run(_record(throughput_dps=dps, **overrides))
 
 
 def test_profiler_detects_hardware():
@@ -67,10 +74,12 @@ def test_schema_and_record_run(db_path):
 def test_get_best_config_picks_highest_throughput(db_path):
     intel = PerformanceIntelligence(db_path)
     assert intel.get_best_config("fp-test", "sig", "balanced") is None
-    intel.record_run(_record(n_workers=2, batch_size=32, throughput_dps=300.0))
-    intel.record_run(_record(n_workers=4, batch_size=64, throughput_dps=800.0))
-    intel.record_run(_record(n_workers=6, batch_size=128, throughput_dps=900.0))
-    intel.record_run(_record(n_workers=8, batch_size=64, throughput_dps=5000.0, used_bypass=True))
+    _runs(intel, 300.0, 300.0, 300.0, n_workers=2, batch_size=32)
+    _runs(intel, 800.0, 100.0, 800.0, n_workers=4, batch_size=64)  # one slow run does not matter
+    assert intel.get_best_config("fp-test", "sig", "balanced") == (4, 64)
+    _runs(intel, 900.0, 900.0, 900.0, n_workers=6, batch_size=128)
+    _runs(intel, 9000.0, 9000.0, n_workers=5, batch_size=64)  # too few runs to compare
+    _runs(intel, *[5000.0] * 3, n_workers=8, batch_size=64, used_bypass=True)
     assert intel.get_best_config("fp-test", "sig", "balanced") == (6, 128)
     assert intel.get_best_config("fp-test", "sig", "balanced", max_workers=4) == (4, 64)
     assert intel.get_best_config("fp-test", "sig", "performance") is None
@@ -110,8 +119,8 @@ def test_level1_ram_budget_caps_workers():
 
 def test_level1_uses_history_within_constraints(db_path):
     intel = PerformanceIntelligence(db_path)
-    intel.record_run(_record(pipeline_signature="sig", n_workers=3, batch_size=48, throughput_dps=999.0))
-    intel.record_run(_record(pipeline_signature="sig", n_workers=12, batch_size=48, throughput_dps=5000.0))
+    _runs(intel, *[999.0] * 3, n_workers=3, batch_size=48)
+    _runs(intel, *[5000.0] * 3, n_workers=12, batch_size=48)
     sched = SmartScheduler(_hw(physical=8), "balanced", intel, "sig")
     plan = sched.plan_pool(worker_mem_mb=100.0)
     assert plan.source == "history"
@@ -146,28 +155,61 @@ def test_autotune_explores_then_exploits(db_path):
     plan = sched.plan_pool(worker_mem_mb=100.0)
     assert plan.n_workers == 3 and plan.candidates == [3, 4]
     assert sched.choose_workers(plan.candidates, 3)[0] == 3  # current one is untried: measure it first
-    intel.record_run(_record(n_workers=3, throughput_dps=450.0, avg_doc_len=200.0))
+    _runs(intel, 450.0, 450.0, n_workers=3)
+    assert sched.choose_workers(plan.candidates, 3)[0] == 3  # two runs are not enough
+    _runs(intel, 450.0, n_workers=3)
     n, why = sched.choose_workers(plan.candidates, 3)
     assert n == 4 and "exploring" in why
-    intel.record_run(_record(n_workers=4, throughput_dps=600.0, avg_doc_len=200.0))
+    _runs(intel, *[600.0] * 3, n_workers=4)
     n, why = sched.choose_workers(plan.candidates, 4)
-    assert n == 4 and "fastest" in why
+    assert n == 4 and "best choice" in why
     # fairness: compares characters/s, not docs/s
-    intel.record_run(_record(n_workers=3, throughput_dps=300.0, avg_doc_len=2000.0))
+    _runs(intel, *[300.0] * 4, n_workers=3, avg_doc_len=2000.0)
     n, why = sched.choose_workers(plan.candidates, 4)
     assert n == 2 and "next to best 3" in why  # hill climb: 3 is now best, its free neighbour is tried
-    intel.record_run(_record(n_workers=2, throughput_dps=100.0, avg_doc_len=200.0))
+    _runs(intel, *[100.0] * 3, n_workers=2)
     assert sched.choose_workers(plan.candidates, 2)[0] == 3
     # a new engine starts directly from the best historical configuration
     assert SmartScheduler(_hw(physical=4), "balanced", intel, "sig", autotune=True).plan_pool(100.0).source == "history"
 
 
+@pytest.mark.parametrize("gain, expected", [(1.0, 3), (1.08, 3), (1.12, 4), (0.8, 3)])
+def test_autotune_needs_a_clear_gain(db_path, gain, expected):
+    intel = PerformanceIntelligence(db_path)
+    sched = SmartScheduler(_hw(physical=4), "balanced", intel, "sig", autotune=True)
+    for n, speed in ((2, 300.0), (3, 450.0), (4, 450.0 * gain)):
+        _runs(intel, speed, speed * 0.3, speed * 1.01, n_workers=n)  # one disturbed run each
+    assert sched.choose_workers([3, 4], 4)[0] == sched.choose_workers([3, 4], 3)[0] == expected
+    assert sched.plan_pool(100.0).n_workers == expected  # a new engine starts there
+
+
+def test_autotune_settles_despite_noise(db_path):
+    """4 workers are 25% faster than 3; every run is off by up to 15%."""
+    rng = random.Random(3)
+    speed = {2: 300.0, 3: 400.0, 4: 500.0}
+    settled = 0
+    for history in range(20):
+        intel = PerformanceIntelligence(db_path.with_name(f"{history}.db"))
+        sched = SmartScheduler(_hw(physical=4), "balanced", intel, "sig", autotune=True)
+        chosen = [3]
+        for _ in range(25):
+            chosen.append(sched.choose_workers([3, 4], chosen[-1])[0])
+            _runs(intel, speed[chosen[-1]] * rng.uniform(0.85, 1.15), n_workers=chosen[-1])
+        settled += set(chosen[-10:]) == {4}
+    assert settled >= 18
+
+
 def test_worker_stats(db_path):
     intel = PerformanceIntelligence(db_path)
-    intel.record_run(_record(n_workers=2, throughput_dps=100.0, avg_doc_len=10.0))
-    intel.record_run(_record(n_workers=2, throughput_dps=300.0, avg_doc_len=10.0))
-    intel.record_run(_record(n_workers=0, used_bypass=True, throughput_dps=999.0))
+    _runs(intel, 100.0, 300.0, n_workers=2, avg_doc_len=10.0)
+    _runs(intel, *[999.0] * 3, n_workers=0, used_bypass=True)
+    assert intel.worker_stats("fp-test", "sig", "balanced") == {}
+    _runs(intel, 200.0, n_workers=2, avg_doc_len=10.0)
     assert intel.worker_stats("fp-test", "sig", "balanced") == {2: 2000.0}
+    _runs(intel, *[900.0] * 9, n_workers=2, avg_doc_len=10.0, unique_doc_count=60)
+    assert intel.worker_stats("fp-test", "sig", "balanced", min_docs=200) == {2: 2000.0}
+    _runs(intel, *[500.0] * 15, n_workers=2, avg_doc_len=10.0)  # old runs leave the window
+    assert intel.worker_stats("fp-test", "sig", "balanced", min_docs=200) == {2: 5000.0}
 
 
 def test_v10_database_is_migrated(db_path):
@@ -178,15 +220,16 @@ def test_v10_database_is_migrated(db_path):
         "used_bypass INTEGER, n_workers INTEGER, batch_size INTEGER, doc_count INTEGER, unique_doc_count INTEGER, "
         "avg_doc_len REAL, duration_sec REAL, throughput_dps REAL, peak_ram_mb REAL)"
     )
-    conn.execute("INSERT INTO runs (timestamp, engine_version, spacy_version, model_name, pipeline_signature, "
-                 "hw_fingerprint, mode, used_bypass, n_workers, batch_size, doc_count, unique_doc_count, "
-                 "avg_doc_len, duration_sec, throughput_dps, peak_ram_mb) "
-                 "VALUES (0, '1.0.0', 'x', 'm', 'sig', 'fp-test', 'balanced', 0, 2, 8, 10, 10, 10, 1, 10, 1)")
+    for _ in range(3):
+        conn.execute("INSERT INTO runs (timestamp, engine_version, spacy_version, model_name, pipeline_signature, "
+                     "hw_fingerprint, mode, used_bypass, n_workers, batch_size, doc_count, unique_doc_count, "
+                     "avg_doc_len, duration_sec, throughput_dps, peak_ram_mb) "
+                     "VALUES (0, '1.0.0', 'x', 'm', 'sig', 'fp-test', 'balanced', 0, 2, 8, 10, 10, 10, 1, 10, 1)")
     conn.commit()
     conn.close()
     intel = PerformanceIntelligence(db_path)
-    intel.record_run(_record(workload="extractor", pool_startup_sec=1.5))
-    assert intel.count_runs() == 2
+    _runs(intel, *[500.0] * 3, workload="extractor", pool_startup_sec=1.5)
+    assert intel.count_runs() == 6
     assert intel.worker_stats("fp-test", "sig", "balanced", workload="doc") == {2: 100.0}
     assert set(intel.worker_stats("fp-test", "sig", "balanced", workload="extractor")) == {4}
 
@@ -196,16 +239,16 @@ def test_autotune_hill_climbs_from_the_best_candidate(db_path):
     sched = SmartScheduler(_hw(physical=16), "balanced", intel, "sig", autotune=True)
     plan = sched.plan_pool(worker_mem_mb=100.0)
     assert plan.candidates == [12, 16] and sched.explore_range(plan.candidates) == (6, 16)
-    intel.record_run(_record(n_workers=12, throughput_dps=10.0, avg_doc_len=100.0))  # 1000 chars/s
-    intel.record_run(_record(n_workers=16, throughput_dps=8.0, avg_doc_len=100.0))
+    _runs(intel, *[10.0] * 3, n_workers=12, avg_doc_len=100.0)  # 1000 chars/s
+    _runs(intel, *[8.0] * 3, n_workers=16, avg_doc_len=100.0)
     assert sched.choose_workers(plan.candidates, 16)[0] == 13
-    intel.record_run(_record(n_workers=13, throughput_dps=9.0, avg_doc_len=100.0))
+    _runs(intel, *[9.0] * 3, n_workers=13, avg_doc_len=100.0)
     assert sched.choose_workers(plan.candidates, 13)[0] == 11
-    intel.record_run(_record(n_workers=11, throughput_dps=9.5, avg_doc_len=100.0))
+    _runs(intel, *[9.5] * 3, n_workers=11, avg_doc_len=100.0)
     n, why = sched.choose_workers(plan.candidates, 11)
-    assert n == 12 and "fastest" in why
+    assert n == 12 and "best choice" in why
     # runs outside the explore range are ignored
-    intel.record_run(_record(n_workers=2, throughput_dps=999.0, avg_doc_len=100.0))
+    _runs(intel, *[999.0] * 3, n_workers=2, avg_doc_len=100.0)
     assert sched.choose_workers(plan.candidates, 12)[0] == 12
 
 

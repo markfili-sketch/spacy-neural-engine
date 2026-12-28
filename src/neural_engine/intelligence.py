@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import statistics
 import time
 from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Dict, Hashable, Iterable, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +60,21 @@ _V11_COLUMNS = {
 
 #: Minimum and maximum ratio for a historical batch to count as "similar".
 SIMILARITY_RATIO = 2.0
+
+#: Runs of one configuration needed before it is compared: one run can be off by 10-20%.
+MIN_RUNS = 3
+#: Most recent runs of a configuration that count, so the history follows the machine.
+RUN_WINDOW = 15
+
+
+def _medians(rows: Iterable[Tuple[Hashable, float]], min_runs: int = 1) -> Dict[Hashable, float]:
+    """Median of the last :data:`RUN_WINDOW` values of each key (rows: most recent first)."""
+    values: Dict[Hashable, List[float]] = {}
+    for key, value in rows:
+        kept = values.setdefault(key, [])
+        if len(kept) < RUN_WINDOW:
+            kept.append(float(value))
+    return {key: statistics.median(kept) for key, kept in values.items() if len(kept) >= min_runs}
 
 
 @dataclass
@@ -141,8 +157,9 @@ class PerformanceIntelligence:
     ) -> Optional[Tuple[int, int]]:
         """Returns the historically best ``(n_workers, batch_size)``.
 
-        Only pool runs (no bypass) are considered; configurations are ranked by
-        mean throughput.
+        Only pool runs (no bypass) are considered. A configuration needs
+        :data:`MIN_RUNS` runs, and the configurations are ranked by their median
+        characters per second (not documents, so different text lengths compare fairly).
 
         Args:
             hw_fingerprint: Hardware fingerprint.
@@ -151,56 +168,65 @@ class PerformanceIntelligence:
             max_workers: Optional upper bound (RAM/core constraint) on ``n_workers``.
 
         Returns:
-            ``(n_workers, batch_size)`` or ``None`` when no history exists.
+            ``(n_workers, batch_size)`` or ``None`` when no configuration has enough runs.
         """
         query = (
-            "SELECT n_workers, batch_size, AVG(throughput_dps) AS tp FROM runs "
+            "SELECT n_workers, batch_size, throughput_dps * avg_doc_len FROM runs "
             "WHERE hw_fingerprint=? AND pipeline_signature=? AND mode=? AND used_bypass=0 "
+            "AND throughput_dps>0 "
         )
         params: list = [hw_fingerprint, pipeline_signature, mode]
         if max_workers is not None:
             query += "AND n_workers<=? "
             params.append(int(max_workers))
-        query += "GROUP BY n_workers, batch_size ORDER BY tp DESC LIMIT 1"
+        query += "ORDER BY id DESC"
         try:
             with closing(self._connect()) as conn:
-                row = conn.execute(query, params).fetchone()
+                rows = conn.execute(query, params).fetchall()
         except sqlite3.Error as exc:
             logger.warning("History lookup failed: %s", exc)
             return None
-        return (int(row[0]), int(row[1])) if row else None
+        speeds = _medians((((int(n), int(batch)), cps) for n, batch, cps in rows), MIN_RUNS)
+        return max(speeds, key=lambda config: speeds[config]) if speeds else None  # type: ignore[return-value]
 
     def worker_stats(
-        self, hw_fingerprint: str, pipeline_signature: str, mode: str, workload: Optional[str] = None
+        self,
+        hw_fingerprint: str,
+        pipeline_signature: str,
+        mode: str,
+        workload: Optional[str] = None,
+        min_docs: int = 0,
     ) -> dict[int, float]:
-        """Mean characters per second of pool runs, by worker count.
+        """Median characters per second of pool runs, by worker count.
 
         Args:
             hw_fingerprint: Hardware fingerprint.
             pipeline_signature: Pipeline signature.
             mode: Engine mode.
             workload: ``"doc"`` / ``"extractor"`` filter (``None`` = all).
+            min_docs: Ignore runs that processed fewer documents.
 
         Returns:
-            ``{n_workers: chars_per_sec}`` for pool runs with a positive throughput.
+            ``{n_workers: chars_per_sec}`` for the worker counts with at least
+            :data:`MIN_RUNS` pool runs.
         """
         query = (
-            "SELECT n_workers, AVG(throughput_dps * avg_doc_len) FROM runs "
+            "SELECT n_workers, throughput_dps * avg_doc_len FROM runs "
             "WHERE hw_fingerprint=? AND pipeline_signature=? AND mode=? AND used_bypass=0 "
-            "AND n_workers>0 AND throughput_dps>0 "
+            "AND n_workers>0 AND throughput_dps>0 AND unique_doc_count>=? "
         )
-        params: list = [hw_fingerprint, pipeline_signature, mode]
+        params: list = [hw_fingerprint, pipeline_signature, mode, int(min_docs)]
         if workload is not None:
             query += "AND workload=? "
             params.append(workload)
-        query += "GROUP BY n_workers"
+        query += "ORDER BY id DESC"
         try:
             with closing(self._connect()) as conn:
                 rows = conn.execute(query, params).fetchall()
         except sqlite3.Error as exc:
             logger.warning("Worker stats lookup failed: %s", exc)
             return {}
-        return {int(n): float(cps) for n, cps in rows}
+        return _medians(((int(n), cps) for n, cps in rows), MIN_RUNS)  # type: ignore[return-value]
 
     def should_bypass(
         self,
@@ -213,7 +239,7 @@ class PerformanceIntelligence:
 
         Runs with a similar size (``doc_count`` and ``avg_doc_len`` within a factor
         :data:`SIMILARITY_RATIO`) are compared via the estimated latency
-        ``doc_count / mean_throughput`` of each execution path.
+        ``doc_count / median_throughput`` of each execution path.
 
         Args:
             hw_fingerprint: Hardware fingerprint.
@@ -229,10 +255,10 @@ class PerformanceIntelligence:
         r = SIMILARITY_RATIO
         avg = max(avg_doc_len, 1.0)
         query = (
-            "SELECT used_bypass, AVG(throughput_dps), COUNT(*) FROM runs "
+            "SELECT used_bypass, throughput_dps FROM runs "
             "WHERE hw_fingerprint=? AND pipeline_signature=? "
             "AND unique_doc_count BETWEEN ? AND ? AND avg_doc_len BETWEEN ? AND ? "
-            "AND throughput_dps > 0 GROUP BY used_bypass"
+            "AND throughput_dps > 0 ORDER BY id DESC"
         )
         params = (
             hw_fingerprint,
@@ -248,7 +274,7 @@ class PerformanceIntelligence:
         except sqlite3.Error as exc:
             logger.warning("Bypass lookup failed: %s", exc)
             return None
-        stats = {bool(row[0]): float(row[1]) for row in rows}
+        stats = _medians((bool(bypass), dps) for bypass, dps in rows)
         if True not in stats or False not in stats:
             return None
         native_latency = doc_count / stats[True]

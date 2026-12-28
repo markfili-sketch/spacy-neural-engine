@@ -75,10 +75,11 @@ def test_extractor_runs_inside_workers(nlp):
 def test_profiles_are_recorded_and_reused(nlp, db_path):
     # n_workers=1 fits every mode's core cap, so history is usable on any machine (e.g. 2-core CI runners).
     with NeuralEngine(nlp, db_path=db_path, n_workers=1, bypass_policy="never") as eng:
-        eng.process(make_texts(100))
+        for start in (0, 1000, 2000):
+            eng.process(make_texts(100, start=start))
         eng.process(make_texts(100))  # pure cache hit: not recorded
     with NeuralEngine(nlp, db_path=db_path) as eng2:
-        assert eng2.intelligence.count_runs() == 1
+        assert eng2.intelligence.count_runs() == 3
         assert eng2.plan.source == "history" and eng2.plan.n_workers == 1
 
 
@@ -163,11 +164,15 @@ def test_engine_autotune_resizes_pool_and_records_fair_runs(nlp, db_path, monkey
         assert eng.last_metrics.n_workers == 1 and "exploring n_workers=1" in eng.last_metrics.bypass_reason
         assert eng.last_metrics.pool_startup_sec > 0  # cold pool: start-up measured separately
         eng.process(make_texts(250, start=1000))
+        eng.process(make_texts(250, start=2000))
+        assert eng.last_metrics.n_workers == 1 and eng.last_metrics.pool_startup_sec < 0.1
+        eng.process(make_texts(250, start=3000))  # one worker was measured three times
         m = eng.last_metrics
         assert m.n_workers == 2 and "exploring n_workers=2" in m.bypass_reason and m.pool_startup_sec > 0
         assert len(eng.pool.worker_pids()) == 2
-        eng.process(make_texts(250, start=2000))
-        assert "fastest" in eng.last_metrics.bypass_reason
+        for start in (4000, 5000, 6000):
+            eng.process(make_texts(250, start=start))
+        assert "best choice" in eng.last_metrics.bypass_reason
         stats = eng.intelligence.worker_stats(eng.hardware.hw_fingerprint, eng.pipeline_signature, "balanced", "doc")
         assert set(stats) == {1, 2}
 
